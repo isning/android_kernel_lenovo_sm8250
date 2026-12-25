@@ -220,6 +220,12 @@ int __scm_smc_call(struct device *dev, const struct qcom_scm_desc *desc,
 		res->result[2] = smc_res.a3;
 	}
 
+	/* Preserve the secure-world failure reason for QSEE app diagnostics. */
+	if (smc_res.a0 && desc->owner == 48)
+		dev_err_ratelimited(dev,
+			"QSEE app SCM cmd=%#x arginfo=%#x raw_status=%ld\n",
+			desc->cmd, desc->arginfo, (long)smc_res.a0);
+
 	return (long)smc_res.a0 ? qcom_scm_remap_error(smc_res.a0) : 0;
 
 }
