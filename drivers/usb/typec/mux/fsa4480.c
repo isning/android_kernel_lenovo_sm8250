@@ -66,6 +66,7 @@ struct fsa4480 {
 
 	u8 cur_enable;
 	bool swap_sbu_lanes;
+	bool hw_inited;
 };
 
 static const struct regmap_config fsa4480_regmap_config = {
@@ -76,11 +77,28 @@ static const struct regmap_config fsa4480_regmap_config = {
 	.disable_locking = true,
 };
 
+static void fsa4480_hw_init_defaults(struct fsa4480 *fsa)
+{
+	regmap_write(fsa->regmap, FSA4480_SLOW_L, 0x00);
+	regmap_write(fsa->regmap, FSA4480_SLOW_R, 0x00);
+	regmap_write(fsa->regmap, FSA4480_SLOW_MIC, 0x00);
+	regmap_write(fsa->regmap, FSA4480_SLOW_SENSE, 0x00);
+	regmap_write(fsa->regmap, FSA4480_SLOW_GND, 0x00);
+	regmap_write(fsa->regmap, FSA4480_DELAY_L_R, 0x00);
+	regmap_write(fsa->regmap, FSA4480_DELAY_L_MIC, 0x00);
+	regmap_write(fsa->regmap, FSA4480_DELAY_L_SENSE, 0x00);
+	regmap_write(fsa->regmap, FSA4480_DELAY_L_AGND, 0x09);
+	fsa->hw_inited = true;
+}
+
 static int fsa4480_set(struct fsa4480 *fsa)
 {
 	bool reverse = (fsa->orientation == TYPEC_ORIENTATION_REVERSE);
 	u8 enable = FSA4480_ENABLE_DEVICE;
 	u8 sel = 0;
+
+	if (!fsa->hw_inited)
+		fsa4480_hw_init_defaults(fsa);
 
 	if (fsa->swap_sbu_lanes)
 		reverse = !reverse;
@@ -135,6 +153,9 @@ static int fsa4480_set(struct fsa4480 *fsa)
 	}
 
 	fsa->cur_enable = enable;
+	dev_info(&fsa->client->dev,
+		 "mux set: mode=%lu svid=0x%04x orient=%d enable=0x%02x sel=0x%02x\n",
+		 fsa->mode, fsa->svid, fsa->orientation, enable, sel);
 
 	return 0;
 }
@@ -269,34 +290,31 @@ static int fsa4480_probe(struct i2c_client *client)
 
 	ret = devm_regulator_get_enable_optional(dev, "vcc");
 	if (ret && ret != -ENODEV)
-		return dev_err_probe(dev, ret, "Failed to get regulator\n");
+		return dev_err_probe(dev, ret, "Failed to get vcc regulator\n");
 
-	ret = regmap_read(fsa->regmap, FSA4480_DEVICE_ID, &val);
-	if (ret)
-		return dev_err_probe(dev, -ENODEV, "FSA4480 not found\n");
+	ret = devm_regulator_get_enable_optional(dev, "vio");
+	if (ret && ret != -ENODEV)
+		return dev_err_probe(dev, ret, "Failed to get vio regulator\n");
 
-	dev_dbg(dev, "Found FSA4480 v%lu.%lu (Vendor ID = %lu)\n",
-		FIELD_GET(FSA4480_DEVICE_ID_VERSION_ID, val),
-		FIELD_GET(FSA4480_DEVICE_ID_REV_ID, val),
-		FIELD_GET(FSA4480_DEVICE_ID_VENDOR_ID, val));
+	usleep_range(3000, 5000);
 
 	/* Safe mode */
 	fsa->cur_enable = FSA4480_ENABLE_DEVICE | FSA4480_ENABLE_USB;
 	fsa->mode = TYPEC_STATE_SAFE;
 	fsa->orientation = TYPEC_ORIENTATION_NONE;
 
-	/* set default settings */
-	regmap_write(fsa->regmap, FSA4480_SLOW_L, 0x00);
-	regmap_write(fsa->regmap, FSA4480_SLOW_R, 0x00);
-	regmap_write(fsa->regmap, FSA4480_SLOW_MIC, 0x00);
-	regmap_write(fsa->regmap, FSA4480_SLOW_SENSE, 0x00);
-	regmap_write(fsa->regmap, FSA4480_SLOW_GND, 0x00);
-	regmap_write(fsa->regmap, FSA4480_DELAY_L_R, 0x00);
-	regmap_write(fsa->regmap, FSA4480_DELAY_L_MIC, 0x00);
-	regmap_write(fsa->regmap, FSA4480_DELAY_L_SENSE, 0x00);
-	regmap_write(fsa->regmap, FSA4480_DELAY_L_AGND, 0x09);
-	regmap_write(fsa->regmap, FSA4480_SWITCH_SELECT, FSA4480_SEL_USB);
-	regmap_write(fsa->regmap, FSA4480_SWITCH_ENABLE, fsa->cur_enable);
+	ret = regmap_read(fsa->regmap, FSA4480_DEVICE_ID, &val);
+	if (ret) {
+		dev_warn(dev, "FSA4480 ID read deferred (%d); keeping mux registered for late rail init\n", ret);
+	} else {
+		dev_info(dev, "Found FSA4480 v%lu.%lu (Vendor ID = %lu)\n",
+			 FIELD_GET(FSA4480_DEVICE_ID_VERSION_ID, val),
+			 FIELD_GET(FSA4480_DEVICE_ID_REV_ID, val),
+			 FIELD_GET(FSA4480_DEVICE_ID_VENDOR_ID, val));
+		fsa4480_hw_init_defaults(fsa);
+		regmap_write(fsa->regmap, FSA4480_SWITCH_SELECT, FSA4480_SEL_USB);
+		regmap_write(fsa->regmap, FSA4480_SWITCH_ENABLE, fsa->cur_enable);
+	}
 
 	sw_desc.drvdata = fsa;
 	sw_desc.fwnode = dev_fwnode(dev);

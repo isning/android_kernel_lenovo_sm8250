@@ -172,7 +172,7 @@ static int nb7vpq904m_set(struct nb7vpq904m *nb7)
 	}
 
 	/* DP Altmode Setup */
-
+	dev_info(&nb7->client->dev, "DP altmode set: mode=%lu svid=0x%04x reverse=%d\n", nb7->mode, nb7->svid, reverse);
 	regmap_write(nb7->regmap, AUX_CC_REG, reverse ? 0x1 : 0x0);
 
 	switch (nb7->mode) {
@@ -437,6 +437,7 @@ static int nb7vpq904m_probe(struct i2c_client *client)
 	ret = regulator_enable(nb7->vcc_supply);
 	if (ret)
 		dev_warn(dev, "Failed to enable vcc: %d\n", ret);
+	usleep_range(2000, 3000);
 
 	gpiod_set_value(nb7->enable_gpio, 1);
 
