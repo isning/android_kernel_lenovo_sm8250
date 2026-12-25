@@ -785,7 +785,7 @@ int msm_dsi_phy_enable(struct msm_dsi_phy *phy,
 	 * there), so restoring its state is consistent with that and gives the
 	 * two links matching post-dividers.
 	 */
-	{
+	if (phy->usecase != MSM_DSI_PHY_SLAVE) {
 		ret = msm_dsi_phy_pll_restore_state(phy);
 		if (ret) {
 			DRM_DEV_ERROR(dev, "%s: failed to restore phy state, %d\n",
