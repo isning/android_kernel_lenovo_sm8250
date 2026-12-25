@@ -992,4 +992,17 @@ config INPUT_STPMIC1_ONKEY
 	  To compile this driver as a module, choose M here: the
 	  module will be called stpmic1_onkey.
 
+config INPUT_GOODIX_FP_SPI
+	tristate "Goodix TEE fingerprint control device"
+	depends on OF && GPIOLIB && REGULATOR && NET
+	help
+	  Controls power, reset and IRQ of Goodix fingerprint sensors whose
+	  SPI traffic and fingerprint processing are owned by a trusted app.
+	  This does not expose images or perform fingerprint matching.
+
+
+config INPUT_LENOVO_HALL
+	tristate "Lenovo tablet magnetic folio Hall switch (SW_LID)"
+	depends on OF && GPIOLIB
+
 endif
