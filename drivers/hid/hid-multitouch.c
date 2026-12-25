@@ -1445,8 +1445,25 @@ static int mt_touch_input_configured(struct hid_device *hdev,
 	    (app->buttons_count == 1))
 		td->is_buttonpad = true;
 
-	if (td->is_buttonpad)
+	if (td->is_buttonpad) {
+		/*
+		 * A clickpad has one physical button under the whole surface;
+		 * the "right button" is synthesised by libinput from the touch
+		 * position. Some panels still advertise Button 2 in their HID
+		 * descriptor though - the Elan 04F3:3164 touchpad on the Lenovo
+		 * TB-J716F does exactly that, and libinput then refuses to
+		 * treat it as a clickpad at all:
+		 *
+		 *   event1 - hid-over-i2c 04F3:3164 Touchpad:
+		 *   kernel bug: clickpad advertising right button
+		 *
+		 * and disables the button-areas click method, so the right-hand
+		 * corner never produces a right click. Clearing BTN_RIGHT here
+		 * lets libinput see a plain clickpad and re-enable button-areas.
+		 */
 		__set_bit(INPUT_PROP_BUTTONPAD, input->propbit);
+		__clear_bit(BTN_RIGHT, input->keybit);
+	}
 
 	if (!td->active_slots) {
 		td->active_slots = devm_kcalloc(&td->hdev->dev,

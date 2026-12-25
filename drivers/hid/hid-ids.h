@@ -452,6 +452,12 @@
 #define USB_DEVICE_ID_EDIFIER_QR30	0xa101	/* EDIFIER Hal0 2.0 SE */
 
 #define USB_VENDOR_ID_ELAN		0x04f3
+/*
+ * Lenovo TB-J716F: the Elan touchpad (04F3:3164) and the Lenovo detachable
+ * keyboard (17EF:610B) are I2C-HID devices. Both are referenced by the
+ * quirk table in i2c-hid-core.c, which uses the I2C_VENDOR_ID_* namespace.
+ */
+#define I2C_VENDOR_ID_ELAN		0x04f3
 #define USB_DEVICE_ID_TOSHIBA_CLICK_L9W	0x0401
 #define USB_DEVICE_ID_HP_X2		0x074d
 #define USB_DEVICE_ID_HP_X2_10_COVER	0x0755
@@ -842,6 +848,7 @@
 #define USB_DEVICE_ID_LD_HEATCONTROL	0x20A0
 
 #define USB_VENDOR_ID_LENOVO		0x17ef
+#define I2C_VENDOR_ID_LENOVO		0x17ef
 #define USB_DEVICE_ID_LENOVO_TPKBD	0x6009
 #define USB_DEVICE_ID_LENOVO_CUSBKBD	0x6047
 #define USB_DEVICE_ID_LENOVO_TPIIUSBKBD	0x60ee

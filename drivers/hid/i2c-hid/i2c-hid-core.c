@@ -153,6 +153,33 @@ static const struct i2c_hid_quirks {
 		 I2C_HID_QUIRK_BOGUS_IRQ },
 	{ I2C_VENDOR_ID_GOODIX, I2C_DEVICE_ID_GOODIX_0D42,
 		 I2C_HID_QUIRK_DELAY_WAKEUP_AFTER_RESUME },
+	/*
+	 * Lenovo TB-J716F (Xiaoxin Pad Pro 2021): both HID peripherals on this
+	 * board - the detachable keyboard (17EF:610B) and the Elan touchpad
+	 * (04F3:3164) - fail to come back from system suspend:
+	 *
+	 *   i2c_hid_of 4-0061: failed to change power setting.
+	 *   i2c_hid_of 4-0061: PM: dpm_run_callback():
+	 *                      i2c_hid_core_pm_resume returns -6
+	 *   i2c_hid_of 4-0061: PM: failed to resume async: error -6
+	 *
+	 * -ENXIO means the SET_POWER(PWR_ON) command sent during resume was
+	 * never acknowledged, so after the first suspend the keyboard stops
+	 * producing any input at all (its IRQ count stays frozen). That is
+	 * exactly the "keyboard does not work on the lock screen" symptom:
+	 * the lock screen appears after the display blanks, i.e. after the
+	 * first suspend/resume cycle.
+	 *
+	 * Skip the SLEEP command on suspend instead, so the controllers stay
+	 * powered and there is nothing to wake up. Costs a little idle power,
+	 * but keeps input alive across the lock screen.
+	 */
+	{ I2C_VENDOR_ID_LENOVO, 0x610b,
+		 I2C_HID_QUIRK_NO_SLEEP_ON_SUSPEND |
+		 I2C_HID_QUIRK_BAD_INPUT_SIZE },
+	{ I2C_VENDOR_ID_ELAN, 0x3164,
+		 I2C_HID_QUIRK_NO_SLEEP_ON_SUSPEND |
+		 I2C_HID_QUIRK_BAD_INPUT_SIZE },
 	{ 0, 0 }
 };
 
