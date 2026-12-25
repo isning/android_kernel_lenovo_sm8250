@@ -297,10 +297,6 @@ static int msm_dp_panel_add_sub120_4k_modes(struct msm_dp_panel *msm_dp_panel,
 		u32 pclk = DIV_ROUND_CLOSEST_ULL(total_px * target_vrefresh[i],
 						 1000);
 
-		/* Clamp 100Hz target inside SM8250 460 MHz dual-LM 876.19 MHz cap */
-		if (pclk > 876000)
-			pclk = 876000;
-
 		mode = drm_mode_duplicate(connector->dev, tmpl);
 		if (!mode)
 			continue;

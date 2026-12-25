@@ -2668,3 +2668,15 @@
 		opp-peak-kBps = <8368000 51609600>;
 	};
 };
+
+&mdp_opp_table {
+	opp-552000000 {
+		opp-hz = /bits/ 64 <552000000>;
+		required-opps = <&rpmhpd_opp_nom_l1>;
+	};
+
+	opp-600000000 {
+		opp-hz = /bits/ 64 <600000000>;
+		required-opps = <&rpmhpd_opp_turbo>;
+	};
+};
