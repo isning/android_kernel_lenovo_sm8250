@@ -77,20 +77,21 @@ static u64 s5k4h7_link_freq_to_pixel_rate(u64 f)
 #define S5K4H7_REG_EXPOSURE		0x0202
 #define S5K4H7_EXPOSURE_MIN		4
 #define S5K4H7_EXPOSURE_STEP		1
-#define S5K4H7_EXPOSURE_DEFAULT		0x0400
+#define S5K4H7_EXPOSURE_DEFAULT		0x0208
 #define S5K4H7_REG_VTS			0x0340
 #define S5K4H7_VTS_MAX			0xffff
-#define S5K4H7_VTS_DEFAULT		0x09a0
+#define S5K4H7_VTS_DEFAULT		0x09e2
+#define S5K4H7_HTS			0x0e68
 
 #define S5K4H7_REG_ANALOG_GAIN		0x0204
-#define S5K4H7_AGAIN_MIN		0
-#define S5K4H7_AGAIN_MAX		0x1f
-#define S5K4H7_AGAIN_DEFAULT		0x08
+#define S5K4H7_AGAIN_MIN		0x20
+#define S5K4H7_AGAIN_MAX		0x200
+#define S5K4H7_AGAIN_DEFAULT		0x20
 
 #define S5K4H7_REG_DIGITAL_GAIN		0x020e
-#define S5K4H7_DGAIN_MIN		0
-#define S5K4H7_DGAIN_MAX		0x3f
-#define S5K4H7_DGAIN_DEFAULT		0x10
+#define S5K4H7_DGAIN_MIN		0x100
+#define S5K4H7_DGAIN_MAX		0xfff
+#define S5K4H7_DGAIN_DEFAULT		0x100
 
 static const s64 s5k4h7_link_freq_menu[] = {
 	S5K4H7_LINK_FREQ_480MHZ,
@@ -487,16 +488,16 @@ static int s5k4h7_set_pad_format(struct v4l2_subdev *sd,
 {
 	struct v4l2_mbus_framefmt *framefmt;
 
+	if (fmt->pad)
+		return -EINVAL;
+
 	framefmt = v4l2_subdev_state_get_format(state, fmt->pad);
 	if (!framefmt)
 		return -EINVAL;
 
-	framefmt->width = fmt->format.width ? fmt->format.width
-					    : S5K4H7_NATIVE_WIDTH;
-	framefmt->height = fmt->format.height ? fmt->format.height
-					      : S5K4H7_NATIVE_HEIGHT;
-	framefmt->code = fmt->format.code ? fmt->format.code
-					  : MEDIA_BUS_FMT_SGRBG10_1X10;
+	framefmt->width = S5K4H7_NATIVE_WIDTH;
+	framefmt->height = S5K4H7_NATIVE_HEIGHT;
+	framefmt->code = MEDIA_BUS_FMT_SGRBG10_1X10;
 	framefmt->field = V4L2_FIELD_NONE;
 	framefmt->colorspace = V4L2_COLORSPACE_RAW;
 	framefmt->ycbcr_enc = V4L2_YCBCR_ENC_601;
@@ -556,7 +557,29 @@ static int s5k4h7_enum_frame_size(struct v4l2_subdev *sd,
 	return 0;
 }
 
+static int s5k4h7_get_selection(struct v4l2_subdev *sd,
+				struct v4l2_subdev_state *state,
+				struct v4l2_subdev_selection *sel)
+{
+	if (sel->pad)
+		return -EINVAL;
+
+	switch (sel->target) {
+	case V4L2_SEL_TGT_NATIVE_SIZE:
+	case V4L2_SEL_TGT_CROP_BOUNDS:
+		sel->r = (struct v4l2_rect) { 0, 0, 3280, 2464 };
+		return 0;
+	case V4L2_SEL_TGT_CROP:
+	case V4L2_SEL_TGT_CROP_DEFAULT:
+		sel->r = (struct v4l2_rect) { 8, 8, 3264, 2448 };
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
 static const struct v4l2_subdev_pad_ops s5k4h7_pad_ops = {
+	.get_selection = s5k4h7_get_selection,
 	.set_fmt = s5k4h7_set_pad_format,
 	.get_fmt = v4l2_subdev_get_fmt,
 	.enum_mbus_code = s5k4h7_enum_mbus_code,
@@ -601,6 +624,54 @@ static const struct media_entity_operations s5k4h7_subdev_entity_ops = {
 	.link_validate = v4l2_subdev_link_validate,
 };
 
+static int s5k4h7_set_ctrl(struct v4l2_ctrl *ctrl)
+{
+	struct s5k4h7 *sensor = container_of(ctrl->handler, struct s5k4h7,
+					     ctrl_handler);
+	struct device *dev = sensor->sd.dev;
+	int ret = 0;
+
+	if (ctrl->id == V4L2_CID_VBLANK)
+		__v4l2_ctrl_modify_range(sensor->exposure, S5K4H7_EXPOSURE_MIN,
+			S5K4H7_NATIVE_HEIGHT + ctrl->val - 4, 1,
+			S5K4H7_EXPOSURE_DEFAULT);
+
+	if (!pm_runtime_get_if_in_use(dev))
+		return 0;
+
+	switch (ctrl->id) {
+	case V4L2_CID_EXPOSURE:
+		ret = s5k4h7_write_reg(sensor, S5K4H7_REG_EXPOSURE,
+				       S5K4H7_REG_VALUE_16BIT, ctrl->val);
+		break;
+	case V4L2_CID_ANALOGUE_GAIN:
+		ret = s5k4h7_write_reg(sensor, S5K4H7_REG_ANALOG_GAIN,
+				       S5K4H7_REG_VALUE_16BIT, ctrl->val);
+		break;
+	case V4L2_CID_DIGITAL_GAIN:
+		for (unsigned int i = 0; i < 4 && !ret; i++)
+			ret = s5k4h7_write_reg(sensor,
+				S5K4H7_REG_DIGITAL_GAIN + i * 2,
+				S5K4H7_REG_VALUE_16BIT, ctrl->val);
+		break;
+	case V4L2_CID_VBLANK:
+		ret = s5k4h7_write_reg(sensor, S5K4H7_REG_VTS,
+				       S5K4H7_REG_VALUE_16BIT,
+				       S5K4H7_NATIVE_HEIGHT + ctrl->val);
+		break;
+	default:
+		ret = -EINVAL;
+		break;
+	}
+
+	pm_runtime_put(dev);
+	return ret;
+}
+
+static const struct v4l2_ctrl_ops s5k4h7_ctrl_ops = {
+	.s_ctrl = s5k4h7_set_ctrl,
+};
+
 static int s5k4h7_init_controls(struct s5k4h7 *sensor)
 {
 	struct v4l2_ctrl_handler *ctrl_hdlr = &sensor->ctrl_handler;
@@ -611,22 +682,38 @@ static int s5k4h7_init_controls(struct s5k4h7 *sensor)
 	if (ret)
 		return ret;
 
-	sensor->exposure = v4l2_ctrl_new_std(ctrl_hdlr, NULL,
+	sensor->exposure = v4l2_ctrl_new_std(ctrl_hdlr, &s5k4h7_ctrl_ops,
 					     V4L2_CID_EXPOSURE,
 					     S5K4H7_EXPOSURE_MIN,
 					     S5K4H7_VTS_DEFAULT - 4,
 					     S5K4H7_EXPOSURE_STEP,
 					     S5K4H7_EXPOSURE_DEFAULT);
-	sensor->again = v4l2_ctrl_new_std(ctrl_hdlr, NULL,
+	sensor->again = v4l2_ctrl_new_std(ctrl_hdlr, &s5k4h7_ctrl_ops,
 					  V4L2_CID_ANALOGUE_GAIN,
 					  S5K4H7_AGAIN_MIN,
 					  S5K4H7_AGAIN_MAX, 1,
 					  S5K4H7_AGAIN_DEFAULT);
-	sensor->dgain = v4l2_ctrl_new_std(ctrl_hdlr, NULL,
+	sensor->dgain = v4l2_ctrl_new_std(ctrl_hdlr, &s5k4h7_ctrl_ops,
 					  V4L2_CID_DIGITAL_GAIN,
 					  S5K4H7_DGAIN_MIN,
 					  S5K4H7_DGAIN_MAX, 1,
 					  S5K4H7_DGAIN_DEFAULT);
+
+	{
+		int hblank_val = S5K4H7_HTS - S5K4H7_NATIVE_WIDTH;
+		struct v4l2_ctrl *hblank = v4l2_ctrl_new_std(ctrl_hdlr, NULL,
+							     V4L2_CID_HBLANK,
+							     hblank_val, hblank_val, 1, hblank_val);
+		if (hblank)
+			hblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+
+		v4l2_ctrl_new_std(ctrl_hdlr, &s5k4h7_ctrl_ops,
+				  V4L2_CID_VBLANK,
+				  S5K4H7_VTS_DEFAULT - S5K4H7_NATIVE_HEIGHT,
+				  S5K4H7_VTS_MAX - S5K4H7_NATIVE_HEIGHT,
+				  1,
+				  S5K4H7_VTS_DEFAULT - S5K4H7_NATIVE_HEIGHT);
+	}
 
 	/*
 	 * The CAMSS CSIPHY needs the CSI-2 transmitter link frequency, which it
@@ -644,22 +731,6 @@ static int s5k4h7_init_controls(struct s5k4h7 *sensor)
 					       V4L2_CID_PIXEL_RATE,
 					       0, S5K4H7_PIXEL_RATE, 1,
 					       S5K4H7_PIXEL_RATE);
-	{
-		/* 3264x2448 @ 30fps: HTS=3688 -> hblank=424, VTS=0x09a0 (2464) -> vblank=16 */
-		struct v4l2_ctrl *hblank = v4l2_ctrl_new_std(ctrl_hdlr, NULL,
-							     V4L2_CID_HBLANK,
-							     424, 424, 1, 424);
-		struct v4l2_ctrl *vblank = v4l2_ctrl_new_std(ctrl_hdlr, NULL,
-							     V4L2_CID_VBLANK,
-							     S5K4H7_VTS_DEFAULT - S5K4H7_NATIVE_HEIGHT,
-							     S5K4H7_VTS_MAX - S5K4H7_NATIVE_HEIGHT,
-							     1,
-							     S5K4H7_VTS_DEFAULT - S5K4H7_NATIVE_HEIGHT);
-		if (hblank)
-			hblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
-		if (vblank)
-			vblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
-	}
 
 	if (ctrl_hdlr->error) {
 		ret = ctrl_hdlr->error;
@@ -815,27 +886,28 @@ static int s5k4h7_probe(struct i2c_client *client)
 	}
 
 	pm_runtime_set_active(&client->dev);
+	pm_runtime_get_noresume(&client->dev);
 	pm_runtime_enable(&client->dev);
-	if (device_property_read_bool(&client->dev, "skip-id-check")) {
-		/* Diagnostic mode: stay powered so the bus can be scanned. */
-		dev_info(&client->dev,
-			 "s5k4h7: diagnostic mode, sensor left powered\n");
-	} else {
-		pm_runtime_set_autosuspend_delay(&client->dev, 1000);
-		pm_runtime_use_autosuspend(&client->dev);
-		pm_runtime_idle(&client->dev);
-	}
+	pm_runtime_set_autosuspend_delay(&client->dev, 1000);
+	pm_runtime_use_autosuspend(&client->dev);
 
 	ret = v4l2_async_register_subdev_sensor(&sensor->sd);
 	if (ret)
 		goto err_pm;
 
+	if (!device_property_read_bool(&client->dev, "skip-id-check"))
+		pm_runtime_put_autosuspend(&client->dev);
+
 	return 0;
 
 err_pm:
 	pm_runtime_disable(&client->dev);
+	pm_runtime_dont_use_autosuspend(&client->dev);
+	pm_runtime_put_noidle(&client->dev);
+	pm_runtime_set_suspended(&client->dev);
 err_power_off:
 	s5k4h7_power_off(&client->dev);
+	v4l2_subdev_cleanup(&sensor->sd);
 err_ctrl:
 	v4l2_ctrl_handler_free(&sensor->ctrl_handler);
 err_entity:
@@ -849,10 +921,14 @@ static void s5k4h7_remove(struct i2c_client *client)
 	struct s5k4h7 *sensor = container_of(sd, struct s5k4h7, sd);
 
 	v4l2_async_unregister_subdev(sd);
-	v4l2_ctrl_handler_free(&sensor->ctrl_handler);
+	v4l2_subdev_cleanup(sd);
 	media_entity_cleanup(&sd->entity);
+	v4l2_ctrl_handler_free(&sensor->ctrl_handler);
 	pm_runtime_disable(&client->dev);
+	if (!pm_runtime_status_suspended(&client->dev))
+		s5k4h7_power_off(&client->dev);
 	pm_runtime_set_suspended(&client->dev);
+	pm_runtime_dont_use_autosuspend(&client->dev);
 }
 
 static DEFINE_RUNTIME_DEV_PM_OPS(s5k4h7_pm_ops, s5k4h7_power_off,

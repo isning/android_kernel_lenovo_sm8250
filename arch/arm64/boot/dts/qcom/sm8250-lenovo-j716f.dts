@@ -167,7 +167,8 @@
 		regulator-enable-ramp-delay = <233>;
 		regulator-boot-on;
 
-		enable-gpios = <&tlmm 61 GPIO_ACTIVE_HIGH>;
+		gpio = <&tlmm 61 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
 
 		vin-supply = <&vph_pwr>;
 	};
@@ -1291,6 +1292,8 @@
 	camera@36 {
 		compatible = "ovti,ov13b10";
 		reg = <0x36>;
+		orientation = <1>;
+		rotation = <0>;
 
 		reset-gpios = <&tlmm 93 GPIO_ACTIVE_LOW>;
 		pinctrl-names = "default", "suspend";
@@ -1333,6 +1336,8 @@
 	front_ir: camera@2d {
 		compatible = "samsung,s5k4h7-ir", "samsung,s5k4h7";
 		reg = <0x2d>;
+		orientation = <0>;
+		rotation = <0>;
 		reset-gpios = <&tlmm 92 GPIO_ACTIVE_LOW>;
 		pinctrl-names = "default", "suspend";
 		pinctrl-0 = <&cam_mclk1_active &cam_front_ir_reset_active>;
@@ -1364,6 +1369,8 @@
 	gc5035: camera@3f {
 		compatible = "galaxycore,gc5035";
 		reg = <0x3f>;
+		orientation = <1>;
+		rotation = <0>;
 
 		reset-gpios = <&tlmm 109 GPIO_ACTIVE_LOW>;
 		pinctrl-names = "default", "suspend";
@@ -1407,6 +1414,8 @@
 	front1: camera@10 {
 		compatible = "samsung,s5k4h7";
 		reg = <0x10>;
+		orientation = <0>;
+		rotation = <0>;
 
 		/* Vendor slot 1: CCI1 master 0, csiphy2, MCLK2 = gpio96,
 		 * RESET2 = gpio78. */
@@ -2447,6 +2456,7 @@
 		vddio-supply = <&vreg_l14a_1p88>;
 		vdd-supply = <&vreg_l11c_3p3>;
 		avdd-supply = <&panel_avdd>;
+		enable-gpios = <&tlmm 60 GPIO_ACTIVE_HIGH>;
 
 		/* vendor: qcom,platform-reset-gpio = <&tlmm 0x4b ...> (pin 75) */
 		reset-gpios = <&tlmm 75 GPIO_ACTIVE_LOW>;
