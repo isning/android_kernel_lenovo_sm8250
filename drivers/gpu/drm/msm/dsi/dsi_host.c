@@ -424,6 +424,11 @@ int dsi_link_clk_set_rate_6g(struct msm_dsi_host *msm_host)
 		}
 	}
 
+	if (clk_get_rate(msm_host->byte_clk))
+		msm_host->byte_clk_rate = clk_get_rate(msm_host->byte_clk);
+	if (clk_get_rate(msm_host->pixel_clk))
+		msm_host->pixel_clk_rate = clk_get_rate(msm_host->pixel_clk);
+
 	return 0;
 }
 
@@ -894,6 +899,9 @@ static void dsi_ctrl_enable(struct msm_dsi_host *msm_host,
 		data |= DSI_EOT_PACKET_CTRL_TX_EOT_APPEND;
 	dsi_write(msm_host, REG_DSI_EOT_PACKET_CTRL, data);
 
+	/* Clear stale power-on FIFO flags before arming error IRQ */
+	dsi_write(msm_host, REG_DSI_FIFO_STATUS, 0x07ffffff);
+
 	/* allow only ack-err-status to generate interrupt */
 	dsi_write(msm_host, REG_DSI_ERR_INT_MASK0, 0x13ff3fe0);
 
@@ -1131,15 +1139,13 @@ static void dsi_timing_setup(struct msm_dsi_host *msm_host, bool is_bonded_dsi)
 static void dsi_sw_reset(struct msm_dsi_host *msm_host)
 {
 	u32 ctrl;
+	bool reenable;
 
 	ctrl = dsi_read(msm_host, REG_DSI_CTRL);
+	reenable = !!(ctrl & DSI_CTRL_ENABLE) || msm_host->enabled;
 
 	if (ctrl & DSI_CTRL_ENABLE) {
 		dsi_write(msm_host, REG_DSI_CTRL, ctrl & ~DSI_CTRL_ENABLE);
-		/*
-		 * dsi controller need to be disabled before
-		 * clocks turned on
-		 */
 		wmb();
 	}
 
@@ -1152,8 +1158,28 @@ static void dsi_sw_reset(struct msm_dsi_host *msm_host)
 	dsi_write(msm_host, REG_DSI_RESET, 0);
 	wmb(); /* controller out of reset */
 
-	if (ctrl & DSI_CTRL_ENABLE) {
-		dsi_write(msm_host, REG_DSI_CTRL, ctrl);
+	if (reenable) {
+		u32 restore = ctrl;
+
+		if (!(restore & DSI_CTRL_ENABLE)) {
+			restore = DSI_CTRL_ENABLE | DSI_CTRL_CLK_EN;
+			restore |= ((DSI_CTRL_LANE0 << msm_host->lanes) -
+				    DSI_CTRL_LANE0);
+		}
+		if (msm_host->enabled) {
+			restore |= DSI_CTRL_ENABLE | DSI_CTRL_CLK_EN;
+			restore |= ((DSI_CTRL_LANE0 << msm_host->lanes) -
+				    DSI_CTRL_LANE0);
+			if (msm_host->mode_flags & MIPI_DSI_MODE_VIDEO) {
+				restore |= DSI_CTRL_VID_MODE_EN;
+			} else {
+				restore |= DSI_CTRL_CMD_MODE_EN;
+				dsi_intr_ctrl(msm_host,
+					      DSI_IRQ_MASK_CMD_MDP_DONE, 1);
+			}
+		}
+
+		dsi_write(msm_host, REG_DSI_CTRL, restore);
 		wmb();	/* make sure dsi controller enabled again */
 	}
 }
@@ -1572,17 +1598,45 @@ static void dsi_err_worker(struct work_struct *work)
 {
 	struct msm_dsi_host *msm_host =
 		container_of(work, struct msm_dsi_host, err_work);
-	u32 status = msm_host->err_work_state;
+	u32 status;
 
-	pr_err_ratelimited("%s: status=%x\n", __func__, status);
-	if (status & DSI_ERR_STATE_MDP_FIFO_UNDERFLOW)
+	mutex_lock(&msm_host->dev_mutex);
+	status = msm_host->err_work_state;
+	if (!msm_host->power_on) {
+		msm_host->err_work_state = 0;
+		mutex_unlock(&msm_host->dev_mutex);
+		return;
+	}
+
+	pr_err_ratelimited("%s: id=%d status=%x\n", __func__, msm_host->id, status);
+	if (status & DSI_ERR_STATE_MDP_FIFO_UNDERFLOW) {
+		u32 ctrl;
+		bool is_vid = !!(msm_host->mode_flags & MIPI_DSI_MODE_VIDEO);
+		u32 need_bit = is_vid ? DSI_CTRL_VID_MODE_EN : DSI_CTRL_CMD_MODE_EN;
+
 		dsi_sw_reset(msm_host);
+		ctrl = dsi_read(msm_host, REG_DSI_CTRL);
+		if (msm_host->enabled &&
+		    ((ctrl & (DSI_CTRL_ENABLE | need_bit)) !=
+		     (DSI_CTRL_ENABLE | need_bit))) {
+			u32 restore = DSI_CTRL_ENABLE | DSI_CTRL_CLK_EN | need_bit;
+
+			restore |= ((DSI_CTRL_LANE0 << msm_host->lanes) -
+				    DSI_CTRL_LANE0);
+			if (!is_vid)
+				dsi_intr_ctrl(msm_host,
+					      DSI_IRQ_MASK_CMD_MDP_DONE, 1);
+			dsi_write(msm_host, REG_DSI_CTRL, restore);
+			wmb();
+		}
+	}
 
 	/* It is safe to clear here because error irq is disabled. */
 	msm_host->err_work_state = 0;
 
 	/* enable dsi error interrupt */
 	dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_ERROR, 1);
+	mutex_unlock(&msm_host->dev_mutex);
 }
 
 static void dsi_ack_err_status(struct msm_dsi_host *msm_host)
@@ -1629,13 +1683,25 @@ static void dsi_dln0_phy_err(struct msm_dsi_host *msm_host)
 
 static void dsi_fifo_status(struct msm_dsi_host *msm_host)
 {
+	const u32 err_mask = DSI_FIFO_STATUS_VIDEO_MDP_FIFO_OVERFLOW |
+			     DSI_FIFO_STATUS_VIDEO_MDP_FIFO_UNDERFLOW |
+			     DSI_FIFO_STATUS_CMD_MDP_FIFO_UNDERFLOW |
+			     DSI_FIFO_STATUS_CMD_DMA_FIFO_UNDERFLOW |
+			     DSI_FIFO_STATUS_DLN0_LP_FIFO_OVERFLOW |
+			     DSI_FIFO_STATUS_DLN0_HS_FIFO_OVERFLOW |
+			     DSI_FIFO_STATUS_DLN0_HS_FIFO_UNDERFLOW |
+			     DSI_FIFO_STATUS_DLN1_HS_FIFO_OVERFLOW |
+			     DSI_FIFO_STATUS_DLN1_HS_FIFO_UNDERFLOW |
+			     DSI_FIFO_STATUS_DLN2_HS_FIFO_OVERFLOW |
+			     DSI_FIFO_STATUS_DLN2_HS_FIFO_UNDERFLOW |
+			     DSI_FIFO_STATUS_DLN3_HS_FIFO_OVERFLOW |
+			     DSI_FIFO_STATUS_DLN3_HS_FIFO_UNDERFLOW;
 	u32 status;
 
 	status = dsi_read(msm_host, REG_DSI_FIFO_STATUS);
 
-	/* fifo underflow, overflow */
-	if (status) {
-		dsi_write(msm_host, REG_DSI_FIFO_STATUS, status);
+	if (status & err_mask) {
+		dsi_write(msm_host, REG_DSI_FIFO_STATUS, status & err_mask);
 		msm_host->err_work_state |= DSI_ERR_STATE_FIFO;
 		if (status & DSI_FIFO_STATUS_CMD_MDP_FIFO_UNDERFLOW)
 			msm_host->err_work_state |=
@@ -2415,6 +2481,7 @@ int msm_dsi_host_enable(struct mipi_dsi_host *host)
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 
+	mutex_lock(&msm_host->dev_mutex);
 	dsi_op_mode_config(msm_host,
 		!!(msm_host->mode_flags & MIPI_DSI_MODE_VIDEO), true);
 
@@ -2428,6 +2495,7 @@ int msm_dsi_host_enable(struct mipi_dsi_host *host)
 	 * }
 	 */
 	msm_host->enabled = true;
+	mutex_unlock(&msm_host->dev_mutex);
 	return 0;
 }
 
@@ -2435,6 +2503,7 @@ int msm_dsi_host_disable(struct mipi_dsi_host *host)
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 
+	mutex_lock(&msm_host->dev_mutex);
 	msm_host->enabled = false;
 	dsi_op_mode_config(msm_host,
 		!!(msm_host->mode_flags & MIPI_DSI_MODE_VIDEO), false);
@@ -2444,6 +2513,7 @@ int msm_dsi_host_disable(struct mipi_dsi_host *host)
 	 * Reset to disable video engine so that we can send off cmd.
 	 */
 	dsi_sw_reset(msm_host);
+	mutex_unlock(&msm_host->dev_mutex);
 
 	return 0;
 }

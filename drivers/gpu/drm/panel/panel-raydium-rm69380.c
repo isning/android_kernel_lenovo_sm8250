@@ -7,7 +7,17 @@
 #include <linux/backlight.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
+#include <linux/math.h>
+#include <linux/math64.h>
 #include <linux/module.h>
+
+static uint anti_mura_floor_dbv = 36;
+module_param(anti_mura_floor_dbv, uint, 0644);
+MODULE_PARM_DESC(anti_mura_floor_dbv, "Minimum hardware DBV floor to avoid Band-3 OLED cloth-grain Mura (default: 36)");
+
+static bool perceptual_lut = true;
+module_param(perceptual_lut, bool, 0644);
+MODULE_PARM_DESC(perceptual_lut, "Map backlight slider via CIE perceptual gamma=2.25 curve (default: true)");
 #include <linux/of.h>
 #include <linux/of_device.h>
 #include <linux/of_graph.h>
@@ -25,6 +35,8 @@ struct rm69380_panel {
 	struct mipi_dsi_device *dsi[2];
 	struct regulator_bulk_data supplies[2];
 	struct gpio_desc *reset_gpio;
+	/* Last brightness written; see rm69380_bl_get_brightness(). */
+	u16 brightness;
 };
 
 static inline
@@ -43,49 +55,135 @@ static void rm69380_reset(struct rm69380_panel *ctx)
 	msleep(30);
 }
 
+/*
+ * Send one DCS command to *both* DSI links.
+ *
+ * This panel is dual-DSI: the RM69380 drives two 1280x1600 halves, each with
+ * its own DSI link. Both controllers must be initialised, otherwise the half
+ * attached to the un-initialised link never lights up. The generated driver
+ * only ever wrote to ctx->dsi[0], so dsi[1] was registered, attached and had
+ * its mode_flags tweaked -- but never received a single init command.
+ *
+ * Same approach as the mainline-verified dual-DSI panel driver
+ * (panel-novatek-nt36523.c: mipi_dsi_dual_dcs_write_seq()).
+ */
+#define rm69380_dual_write_seq(ctx0, ctx1, cmd, seq...)			\
+	do {								\
+		mipi_dsi_dcs_write_seq_multi(ctx0, cmd, seq);		\
+		if (ctx1)						\
+			mipi_dsi_dcs_write_seq_multi(ctx1, cmd, seq);	\
+	} while (0)
+
+#define rm69380_dual_tear_on(ctx0, ctx1, mode)				\
+	do {								\
+		mipi_dsi_dcs_set_tear_on_multi(ctx0, mode);		\
+		if (ctx1)						\
+			mipi_dsi_dcs_set_tear_on_multi(ctx1, mode);	\
+	} while (0)
+
+#define rm69380_dual_exit_sleep(ctx0, ctx1)				\
+	do {								\
+		mipi_dsi_dcs_exit_sleep_mode_multi(ctx0);		\
+		if (ctx1)						\
+			mipi_dsi_dcs_exit_sleep_mode_multi(ctx1);	\
+	} while (0)
+
+#define rm69380_dual_display_on(ctx0, ctx1)				\
+	do {								\
+		mipi_dsi_dcs_set_display_on_multi(ctx0);		\
+		if (ctx1)						\
+			mipi_dsi_dcs_set_display_on_multi(ctx1);	\
+	} while (0)
+
 static int rm69380_on(struct rm69380_panel *ctx)
 {
 	struct mipi_dsi_device *dsi = ctx->dsi[0];
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = dsi };
+	/* second link; NULL when the panel is driven single-DSI */
+	struct mipi_dsi_multi_context dsi1_ctx = { .dsi = ctx->dsi[1] };
+	struct mipi_dsi_multi_context *c1 = ctx->dsi[1] ? &dsi1_ctx : NULL;
 
 	dsi->mode_flags |= MIPI_DSI_MODE_LPM;
 	if (ctx->dsi[1])
 		ctx->dsi[1]->mode_flags |= MIPI_DSI_MODE_LPM;
 
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xfe, 0xd4);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x00, 0x80);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xfe, 0xd0);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x48, 0x00);
+	rm69380_dual_write_seq(&dsi_ctx, c1, 0xfe, 0xd4);
+	rm69380_dual_write_seq(&dsi_ctx, c1, 0x00, 0x80);
+	rm69380_dual_write_seq(&dsi_ctx, c1, 0xfe, 0xd0);
+	rm69380_dual_write_seq(&dsi_ctx, c1, 0x48, 0x00);
+
+	/*
+	 * Page-0x26 settings. The vendor sends these to the PRIMARY link only;
+	 * its "second" panel node omits exactly this group and is otherwise
+	 * identical (verified by decoding both blobs from the device's dtbo).
+	 */
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xfe, 0x26);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x75, 0x3f);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x1d, 0x1a);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xfe, 0x00);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_WRITE_CONTROL_DISPLAY, 0x28);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xc2, 0x08);
 
-	mipi_dsi_dcs_set_tear_on_multi(&dsi_ctx, MIPI_DSI_DCS_TEAR_MODE_VBLANK);
-	mipi_dsi_dcs_exit_sleep_mode_multi(&dsi_ctx);
-	mipi_dsi_msleep(&dsi_ctx, 20);
+	rm69380_dual_write_seq(&dsi_ctx, c1, 0xfe, 0x00);
+	rm69380_dual_write_seq(&dsi_ctx, c1, MIPI_DCS_WRITE_CONTROL_DISPLAY,
+			       0x28);
+	rm69380_dual_write_seq(&dsi_ctx, c1, 0xc2, 0x08);
 
-	mipi_dsi_dcs_set_display_on_multi(&dsi_ctx);
+	rm69380_dual_tear_on(&dsi_ctx, c1, MIPI_DSI_DCS_TEAR_MODE_VBLANK);
+
+	/*
+	 * Set the initial brightness, as the vendor sequence does:
+	 *     39 01 00 00 00 00 03 51 07 ff
+	 * i.e. DCS 0x51 (set_display_brightness) with the 16-bit value 0x07ff
+	 * = 2047 = max. Written as a raw sequence because only the 8-bit
+	 * _multi helper exists (mipi_dsi_dcs_set_display_brightness_multi).
+	 *
+	 * The generated driver omitted this, and nothing else sets it either:
+	 * backlight_update_status() only runs on a sysfs write or on
+	 * register/resume, so the panel came up with its brightness register
+	 * at 0 and the AMOLED stayed black even though the DSI link was
+	 * streaming correctly. The mainline-verified SM8250 panel driver sets
+	 * an initial brightness in its enable path too
+	 * (panel-novatek-nt36523.c: mipi_dsi_dcs_set_display_brightness(dsi, 18)).
+	 */
+	rm69380_dual_write_seq(&dsi_ctx, c1, MIPI_DCS_SET_DISPLAY_BRIGHTNESS,
+			       0x07, 0xff);
+
+	rm69380_dual_exit_sleep(&dsi_ctx, c1);
+	/* RM69380 3.8.2.4: wait 120ms for dual-DDIC OTP/SPI-Flash Demura LUT settle */
+	if (!dsi_ctx.accum_err && (!c1 || !dsi1_ctx.accum_err))
+		msleep(120);
+
+	rm69380_dual_display_on(&dsi_ctx, c1);
 	mipi_dsi_msleep(&dsi_ctx, 36);
+	if (c1)
+		mipi_dsi_msleep(c1, 36);
 
-	return dsi_ctx.accum_err;
+	return dsi_ctx.accum_err ? dsi_ctx.accum_err : (c1 ? dsi1_ctx.accum_err : 0);
 }
 
 static void rm69380_off(struct rm69380_panel *ctx)
 {
 	struct mipi_dsi_device *dsi = ctx->dsi[0];
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = dsi };
+	struct mipi_dsi_multi_context dsi1_ctx = { .dsi = ctx->dsi[1] };
+	struct mipi_dsi_multi_context *c1 = ctx->dsi[1] ? &dsi1_ctx : NULL;
 
 	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 	if (ctx->dsi[1])
 		ctx->dsi[1]->mode_flags &= ~MIPI_DSI_MODE_LPM;
 
+	/* both links must be taken down, mirroring rm69380_on() */
 	mipi_dsi_dcs_set_display_off_multi(&dsi_ctx);
+	if (c1)
+		mipi_dsi_dcs_set_display_off_multi(c1);
 	mipi_dsi_msleep(&dsi_ctx, 35);
+	if (c1)
+		mipi_dsi_msleep(c1, 35);
+
 	mipi_dsi_dcs_enter_sleep_mode_multi(&dsi_ctx);
+	if (c1)
+		mipi_dsi_dcs_enter_sleep_mode_multi(c1);
 	mipi_dsi_msleep(&dsi_ctx, 20);
+	if (c1)
+		mipi_dsi_msleep(c1, 20);
 }
 
 static int rm69380_prepare(struct drm_panel *panel)
@@ -94,8 +192,11 @@ static int rm69380_prepare(struct drm_panel *panel)
 	int ret;
 
 	ret = regulator_bulk_enable(ARRAY_SIZE(ctx->supplies), ctx->supplies);
-	if (ret < 0)
+	if (ret < 0) {
+		dev_err(&ctx->dsi[0]->dev,
+			"failed to enable regulators: %d\n", ret);
 		return ret;
+	}
 
 	rm69380_reset(ctx);
 
@@ -120,12 +221,34 @@ static int rm69380_unprepare(struct drm_panel *panel)
 	return 0;
 }
 
+/*
+ * Dual-DSI timing. The panel is two 1280x1600 links driven as one 2560x1600
+ * surface, and msm halves the horizontal timings before programming each link
+ * (dsi_calc_pclk() -> pclk = htotal/2 * vtotal * fps for bonded DSI).
+ *
+ * The horizontal porches must therefore be expressed for the *full* width, i.e.
+ * doubled, so that the halving reproduces the panel's per-link values from the
+ * vendor DT (h-front-porch 32, h-pulse-width 12, h-back-porch 38):
+ *
+ *     htotal 2724 / 2 = 1362 = 1280 + 32 + 12 + 38   (vendor, per link)
+ *     pclk = 2724 * 1632 * 90 / 2 = 200.05 MHz       (vendor, per link)
+ *
+ * Using undoubled porches (htotal 2642) yields only 1321 per link and a
+ * 194.03 MHz pixel clock -- 3% low. Measured on the device, that is exactly
+ * what msm programmed ("dsi_calc_pclk pclk=194028000"), and the panel never
+ * locked: the DPU enabled its CRTC, the DSI PHY came up and the PLL locked,
+ * but no frames appeared. Note the vertical porches are NOT split, so they stay
+ * at the vendor values.
+ *
+ * This matches the convention used by the working dual-DSI reference
+ * (sm8250-xiaomi-elish: per-link mode with matching per-link porches).
+ */
 static const struct drm_display_mode rm69380_mode = {
-	.clock = (2560 + 32 + 12 + 38) * (1600 + 20 + 4 + 8) * 90 / 1000,
+	.clock = (2560 + 64 + 24 + 76) * (1600 + 20 + 4 + 8) * 90 / 1000,
 	.hdisplay = 2560,
-	.hsync_start = 2560 + 32,
-	.hsync_end = 2560 + 32 + 12,
-	.htotal = 2560 + 32 + 12 + 38,
+	.hsync_start = 2560 + 64,
+	.hsync_end = 2560 + 64 + 24,
+	.htotal = 2560 + 64 + 24 + 76,
 	.vdisplay = 1600,
 	.vsync_start = 1600 + 20,
 	.vsync_end = 1600 + 20 + 4,
@@ -150,16 +273,58 @@ static const struct drm_panel_funcs rm69380_panel_funcs = {
 static int rm69380_bl_update_status(struct backlight_device *bl)
 {
 	struct mipi_dsi_device *dsi = bl_get_data(bl);
+	struct rm69380_panel *ctx = mipi_dsi_get_drvdata(dsi);
 	u16 brightness = backlight_get_brightness(bl);
-	int ret;
+	u16 hw_dbv = brightness;
+	unsigned long mode_flags[2];
+	int i, ret = 0;
 
-	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+	if (!ctx)
+		return -ENODEV;
 
-	ret = mipi_dsi_dcs_set_display_brightness_large(dsi, brightness);
+	if (brightness > 0) {
+		u32 floor_v = clamp_t(u32, anti_mura_floor_dbv, 1U, 2047U);
+		if (perceptual_lut && brightness < 2047) {
+			u32 q24 = ((u32)brightness << 24) / 2047U;
+			u32 r1 = int_sqrt(q24);
+			u32 r2 = int_sqrt(r1 << 12);
+			u64 num = (u64)brightness * (u64)brightness * (u64)r2 * (u64)(2047U - floor_v);
+			u64 den = 2047ULL * 2047ULL * 4096ULL;
+			hw_dbv = (u16)clamp_t(u32, floor_v + (u32)DIV64_U64_ROUND_CLOSEST(num, den), floor_v, 2047U);
+		} else {
+			hw_dbv = (u16)max_t(u32, brightness, floor_v);
+		}
+	}
+
+	/*
+	 * In MSM bonded sync mode a command on DSI_0 returns success without
+	 * transmitting. DSI_1 triggers the same payload on both controllers,
+	 * so brightness must follow the dual-link initialization sequence.
+	 */
+	for (i = 0; i < ARRAY_SIZE(ctx->dsi); i++) {
+		if (!ctx->dsi[i])
+			continue;
+		mode_flags[i] = ctx->dsi[i]->mode_flags;
+		ctx->dsi[i]->mode_flags &= ~MIPI_DSI_MODE_LPM;
+	}
+
+	for (i = 0; i < ARRAY_SIZE(ctx->dsi); i++) {
+		if (!ctx->dsi[i])
+			continue;
+		ret = mipi_dsi_dcs_set_display_brightness_large(ctx->dsi[i],
+							 hw_dbv);
+		if (ret < 0)
+			break;
+	}
+
+	/* Restore each link's previous transfer mode, including on failure. */
+	for (i = 0; i < ARRAY_SIZE(ctx->dsi); i++)
+		if (ctx->dsi[i])
+			ctx->dsi[i]->mode_flags = mode_flags[i];
 	if (ret < 0)
 		return ret;
 
-	dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+	ctx->brightness = brightness;
 
 	return 0;
 }
@@ -167,18 +332,20 @@ static int rm69380_bl_update_status(struct backlight_device *bl)
 static int rm69380_bl_get_brightness(struct backlight_device *bl)
 {
 	struct mipi_dsi_device *dsi = bl_get_data(bl);
-	u16 brightness;
-	int ret;
+	struct rm69380_panel *ctx = mipi_dsi_get_drvdata(dsi);
 
-	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+	/*
+	 * Return the cached value rather than issuing DCS 0x52.
+	 *
+	 * This panel does not answer get_display_brightness_large: every read
+	 * logs "msm_dsi_host_cmd_rx:Invalid response cmd" and fails, so
+	 * actual_brightness reads back as -ENODATA and GNOME hides the
+	 * brightness slider entirely.
+	 */
+	if (ctx)
+		return ctx->brightness;
 
-	ret = mipi_dsi_dcs_get_display_brightness_large(dsi, &brightness);
-	if (ret < 0)
-		return ret;
-
-	dsi->mode_flags |= MIPI_DSI_MODE_LPM;
-
-	return brightness;
+	return 0;
 }
 
 static const struct backlight_ops rm69380_bl_ops = {
@@ -267,6 +434,18 @@ static int rm69380_probe(struct mipi_dsi_device *dsi)
 
 		ctx->dsi[i]->lanes = 4;
 		ctx->dsi[i]->format = MIPI_DSI_FMT_RGB888;
+		/*
+		 * Command burst mode: MIPI_DSI_MODE_VIDEO_BURST |
+		 * MIPI_DSI_CLOCK_NON_CONTINUOUS (no MIPI_DSI_MODE_VIDEO).
+		 *
+		 * msm_dsi_is_cmd_mode() tests !(host_flags & MIPI_DSI_MODE_VIDEO),
+		 * so omitting MIPI_DSI_MODE_VIDEO selects dpu_encoder_phys_cmd,
+		 * which uses TE from gpio66 (wired to mdp_vsync in the DTS) to
+		 * pace kickoffs.
+		 *
+		 * This matches the upstream driver for lenovo,j716f-edo-rm69380
+		 * and the vendor DT's "dsi_cmd_mode" topology.
+		 */
 		ctx->dsi[i]->mode_flags = MIPI_DSI_MODE_VIDEO_BURST |
 					  MIPI_DSI_CLOCK_NON_CONTINUOUS;
 
