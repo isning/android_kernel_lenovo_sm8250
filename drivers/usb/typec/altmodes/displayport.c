@@ -9,9 +9,11 @@
  */
 
 #include <linux/delay.h>
+#include <linux/jiffies.h>
 #include <linux/mutex.h>
 #include <linux/module.h>
 #include <linux/property.h>
+#include <linux/workqueue.h>
 #include <linux/usb/pd_vdo.h>
 #include <linux/usb/typec_dp.h>
 #include <drm/drm_connector.h>
@@ -75,6 +77,8 @@ struct dp_altmode {
 
 	struct mutex lock; /* device lock */
 	struct work_struct work;
+	struct delayed_work hpd_retry_work;
+	u8 hpd_retry_left;
 	struct typec_altmode *alt;
 	const struct typec_altmode *port;
 	struct fwnode_handle *connector_fwnode;
@@ -94,6 +98,37 @@ static int dp_altmode_notify(struct dp_altmode *dp)
 	}
 
 	return typec_altmode_notify(dp->alt, conf, &dp->data);
+}
+
+static void dp_altmode_arm_hpd_retry(struct dp_altmode *dp)
+{
+	if (dp->hpd && dp->data.conf && dp->connector_fwnode) {
+		dp->hpd_retry_left = 4;
+		mod_delayed_work(system_wq, &dp->hpd_retry_work,
+				 msecs_to_jiffies(750));
+	} else {
+		dp->hpd_retry_left = 0;
+		cancel_delayed_work(&dp->hpd_retry_work);
+	}
+}
+
+static void dp_altmode_hpd_retry_work(struct work_struct *work)
+{
+	struct dp_altmode *dp = container_of(to_delayed_work(work),
+					     struct dp_altmode,
+					     hpd_retry_work);
+
+	mutex_lock(&dp->lock);
+	if (dp->hpd && dp->data.conf && dp->connector_fwnode &&
+	    dp->hpd_retry_left > 0) {
+		dp->hpd_retry_left--;
+		drm_connector_oob_hotplug_event(dp->connector_fwnode,
+						connector_status_connected);
+		if (dp->hpd_retry_left > 0)
+			mod_delayed_work(system_wq, &dp->hpd_retry_work,
+					 msecs_to_jiffies(750));
+	}
+	mutex_unlock(&dp->lock);
 }
 
 static int dp_altmode_configure(struct dp_altmode *dp, u8 con)
@@ -187,6 +222,15 @@ static int dp_altmode_status_update(struct dp_altmode *dp)
 				dp->pending_irq_hpd = true;
 		}
 	} else {
+		bool rising_hpd = !dp->hpd && hpd;
+
+		ret = dp_altmode_notify(dp);
+		if (ret)
+			return ret;
+
+		if (rising_hpd)
+			usleep_range(4000, 6000);
+
 		drm_connector_oob_hotplug_event(dp->connector_fwnode,
 						hpd ? connector_status_connected :
 						      connector_status_disconnected);
@@ -196,6 +240,7 @@ static int dp_altmode_status_update(struct dp_altmode *dp)
 			dp->irq_hpd_count++;
 			sysfs_notify(&dp->alt->dev.kobj, "displayport", "irq_hpd");
 		}
+		dp_altmode_arm_hpd_retry(dp);
 	}
 
 	return ret;
@@ -203,16 +248,26 @@ static int dp_altmode_status_update(struct dp_altmode *dp)
 
 static int dp_altmode_configured(struct dp_altmode *dp)
 {
+	int ret;
+
 	sysfs_notify(&dp->alt->dev.kobj, "displayport", "configuration");
 	sysfs_notify(&dp->alt->dev.kobj, "displayport", "pin_assignment");
+
 	/*
-	 * If the DFP_D/UFP_D sends a change in HPD when first notifying the
-	 * DisplayPort driver that it is connected, then we wait until
-	 * configuration is complete to signal HPD.
+	 * Switch Type-C muxes, retimer, combo PHY, and SBU AUX switch out of
+	 * TYPEC_STATE_SAFE into DisplayPort modal state BEFORE signaling DRM
+	 * OOB HPD, so AUX transactions do not hit an open SBU switch.
 	 */
-	if (dp->pending_hpd) {
+	ret = dp_altmode_notify(dp);
+	if (ret)
+		return ret;
+
+	if (dp->pending_hpd && dp->data.conf) {
+		if (dp->hpd)
+			usleep_range(4000, 6000);
 		drm_connector_oob_hotplug_event(dp->connector_fwnode,
-						connector_status_connected);
+						dp->hpd ? connector_status_connected :
+							  connector_status_disconnected);
 		sysfs_notify(&dp->alt->dev.kobj, "displayport", "hpd");
 		dp->pending_hpd = false;
 		if (dp->pending_irq_hpd) {
@@ -220,9 +275,15 @@ static int dp_altmode_configured(struct dp_altmode *dp)
 			sysfs_notify(&dp->alt->dev.kobj, "displayport", "irq_hpd");
 			dp->pending_irq_hpd = false;
 		}
+		dp_altmode_arm_hpd_retry(dp);
+	} else if (!dp->data.conf) {
+		dp->pending_hpd = false;
+		dp->pending_irq_hpd = false;
+		dp->hpd = false;
+		dp_altmode_arm_hpd_retry(dp);
 	}
 
-	return dp_altmode_notify(dp);
+	return 0;
 }
 
 static int dp_altmode_configure_vdm(struct dp_altmode *dp, u32 conf)
@@ -360,9 +421,6 @@ static void dp_altmode_attention(struct typec_altmode *alt, const u32 vdo)
 	if (dp_altmode_status_update(dp))
 		dev_warn(&alt->dev, "%s: status update failed\n", __func__);
 
-	if (dp_altmode_notify(dp))
-		dev_err(&alt->dev, "%s: notification failed\n", __func__);
-
 	if (old_state == DP_STATE_IDLE && dp->state != DP_STATE_IDLE)
 		schedule_work(&dp->work);
 
@@ -401,6 +459,8 @@ static int dp_altmode_vdm(struct typec_altmode *alt,
 				dp->hpd = false;
 				sysfs_notify(&dp->alt->dev.kobj, "displayport", "hpd");
 			}
+			dp_altmode_arm_hpd_retry(dp);
+			dp_altmode_notify(dp);
 			if (dp->plug_prime)
 				dp->state = DP_STATE_EXIT_PRIME;
 			break;
@@ -783,6 +843,7 @@ int dp_altmode_probe(struct typec_altmode *alt)
 	}
 
 	INIT_WORK(&dp->work, dp_altmode_work);
+	INIT_DELAYED_WORK(&dp->hpd_retry_work, dp_altmode_hpd_retry_work);
 	mutex_init(&dp->lock);
 	dp->port = port;
 	dp->alt = alt;
@@ -821,6 +882,7 @@ void dp_altmode_remove(struct typec_altmode *alt)
 	struct dp_altmode *dp = typec_altmode_get_drvdata(alt);
 
 	cancel_work_sync(&dp->work);
+	cancel_delayed_work_sync(&dp->hpd_retry_work);
 	typec_altmode_put_plug(dp->plug_prime);
 
 	if (dp->connector_fwnode) {

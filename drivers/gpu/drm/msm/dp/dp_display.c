@@ -83,6 +83,9 @@ struct msm_dp_display_private {
 	bool core_initialized;
 	bool phy_initialized;
 	bool audio_supported;
+	bool hpd_pm_active;
+	bool bridge_pm_active;
+	u32 disconnect_wait_cnt;
 
 	struct drm_device *drm_dev;
 
@@ -396,9 +399,15 @@ static int msm_dp_display_process_hpd_high(struct msm_dp_display_private *dp)
 	struct drm_connector *connector = dp->msm_dp_display.connector;
 	const struct drm_display_info *info = &connector->display_info;
 	int rc = 0;
+	int attempt;
 	u8 dpcd[DP_RECEIVER_CAP_SIZE];
 
-	rc = drm_dp_read_dpcd_caps(dp->aux, dpcd);
+	for (attempt = 0; attempt < 4; attempt++) {
+		rc = drm_dp_read_dpcd_caps(dp->aux, dpcd);
+		if (!rc)
+			break;
+		msleep(25);
+	}
 	if (rc)
 		goto end;
 
@@ -581,6 +590,8 @@ static int msm_dp_display_usbpd_attention_cb(struct device *dev)
 	return rc;
 }
 
+static int msm_dp_display_disable(struct msm_dp_display_private *dp);
+
 static int msm_dp_hpd_plug_handle(struct msm_dp_display_private *dp, u32 data)
 {
 	u32 state;
@@ -606,23 +617,48 @@ static int msm_dp_hpd_plug_handle(struct msm_dp_display_private *dp, u32 data)
 	}
 
 	if (state == ST_DISCONNECT_PENDING) {
-		/* wait until ST_DISCONNECTED */
-		msm_dp_add_event(dp, EV_HPD_PLUG_INT, 0, 1); /* delay = 1 */
-		mutex_unlock(&dp->event_mutex);
-		return 0;
+		if (++dp->disconnect_wait_cnt < 15) {
+			/* wait until ST_DISCONNECTED */
+			msm_dp_add_event(dp, EV_HPD_PLUG_INT, 0, 1); /* delay = 1 */
+			mutex_unlock(&dp->event_mutex);
+			return 0;
+		}
+		DRM_WARN("forcing recovery from stuck ST_DISCONNECT_PENDING\n");
+		msm_dp_display_disable(dp);
+		if (dp->bridge_pm_active) {
+			dp->bridge_pm_active = false;
+			pm_runtime_put_sync(&pdev->dev);
+		}
+		dp->hpd_state = ST_DISCONNECTED;
+		dp->disconnect_wait_cnt = 0;
+	}
+	dp->disconnect_wait_cnt = 0;
+
+	if (!dp->hpd_pm_active) {
+		ret = pm_runtime_resume_and_get(&pdev->dev);
+		if (ret) {
+			DRM_ERROR("failed to pm_runtime_resume\n");
+			mutex_unlock(&dp->event_mutex);
+			return ret;
+		}
+		dp->hpd_pm_active = true;
 	}
 
-	ret = pm_runtime_resume_and_get(&pdev->dev);
-	if (ret) {
-		DRM_ERROR("failed to pm_runtime_resume\n");
-		mutex_unlock(&dp->event_mutex);
-		return ret;
+	if (!dp->core_initialized) {
+		msm_dp_display_host_init(dp);
+	} else {
+		msm_dp_ctrl_enable_irq(dp->ctrl);
+		msm_dp_aux_init(dp->aux);
 	}
+	msm_dp_aux_enable_xfers(dp->aux, true);
 
 	ret = msm_dp_display_usbpd_configure_cb(&pdev->dev);
 	if (ret) {	/* link train failed */
 		dp->hpd_state = ST_DISCONNECTED;
-		pm_runtime_put_sync(&pdev->dev);
+		if (dp->hpd_pm_active) {
+			dp->hpd_pm_active = false;
+			pm_runtime_put_sync(&pdev->dev);
+		}
 	} else {
 		dp->hpd_state = ST_MAINLINK_READY;
 	}
@@ -672,9 +708,17 @@ static int msm_dp_hpd_unplug_handle(struct msm_dp_display_private *dp, u32 data)
 			msm_dp_display_host_phy_exit(dp);
 		}
 		msm_dp_display_notify_disconnect(&dp->msm_dp_display.pdev->dev);
+		if (dp->hpd_pm_active) {
+			dp->hpd_pm_active = false;
+			pm_runtime_put_sync(&pdev->dev);
+		}
 		mutex_unlock(&dp->event_mutex);
 		return 0;
 	} else if (state == ST_DISCONNECT_PENDING) {
+		if (dp->hpd_pm_active) {
+			dp->hpd_pm_active = false;
+			pm_runtime_put_sync(&pdev->dev);
+		}
 		mutex_unlock(&dp->event_mutex);
 		return 0;
 	} else if (state == ST_MAINLINK_READY) {
@@ -682,7 +726,10 @@ static int msm_dp_hpd_unplug_handle(struct msm_dp_display_private *dp, u32 data)
 		msm_dp_display_host_phy_exit(dp);
 		dp->hpd_state = ST_DISCONNECTED;
 		msm_dp_display_notify_disconnect(&dp->msm_dp_display.pdev->dev);
-		pm_runtime_put_sync(&pdev->dev);
+		if (dp->hpd_pm_active) {
+			dp->hpd_pm_active = false;
+			pm_runtime_put_sync(&pdev->dev);
+		}
 		mutex_unlock(&dp->event_mutex);
 		return 0;
 	}
@@ -706,7 +753,10 @@ static int msm_dp_hpd_unplug_handle(struct msm_dp_display_private *dp, u32 data)
 			dp->msm_dp_display.connector_type, state);
 
 	/* uevent will complete disconnection part */
-	pm_runtime_put_sync(&pdev->dev);
+	if (dp->hpd_pm_active) {
+		dp->hpd_pm_active = false;
+		pm_runtime_put_sync(&pdev->dev);
+	}
 	mutex_unlock(&dp->event_mutex);
 	return 0;
 }
@@ -882,8 +932,11 @@ static int msm_dp_display_disable(struct msm_dp_display_private *dp)
 {
 	struct msm_dp *msm_dp_display = &dp->msm_dp_display;
 
-	if (!msm_dp_display->power_on)
+	if (!msm_dp_display->power_on) {
+		if (dp->hpd_state == ST_DISCONNECT_PENDING)
+			msm_dp_display_host_phy_exit(dp);
 		return 0;
+	}
 
 	/* wait only if audio was enabled */
 	if (msm_dp_display->audio_enabled) {
@@ -1616,11 +1669,35 @@ struct drm_dsc_config *msm_dp_get_dsc_config(struct msm_dp *msm_dp_display,
 	return &dp->panel->dsc;
 }
 
+/*
+ * DPU INTF_DP drives active-high internal HSYNC/VSYNC signals
+ * (INTF_POLARITY_CTL = 0). On SM8250 DP v1.2 in SDE_PERIPH_UPDATE + DSC mode,
+ * programming REG_DP_HSYNC_VSYNC_WIDTH_POLARITY BIT(31) (v_active_low = 1) on
+ * VESA CVT-RB / CVT-RBv2 modes (-VSync) inverts the DP controller's VBlank
+ * PPS SDP window relative to DPU CTL_PERIPH_FLUSH, leaving MMSS_DP_FLUSH
+ * BIT(0) stuck at 1 so the sink never receives the 128-byte DSC PPS SDP.
+ * Normalize DSC adjusted_mode sync flags to active-high (+HSync/+VSync) while
+ * preserving the sink's exact native EDID pixel clock and blanking geometry.
+ */
+void msm_dp_bridge_adjust_dsc_mode(struct msm_dp *dp,
+				   struct drm_display_mode *adj_mode,
+				   const struct drm_connector_state *conn_state)
+{
+	if (!dp || !adj_mode || !adj_mode->clock || !dp->connector)
+		return;
+
+	if (!msm_dp_is_dsc_mode(dp, adj_mode, conn_state))
+		return;
+
+	adj_mode->flags &= ~(DRM_MODE_FLAG_NHSYNC | DRM_MODE_FLAG_NVSYNC);
+	adj_mode->flags |= DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC;
+}
+
 void msm_dp_pps_flush(struct msm_dp *msm_dp_display)
 {
 	struct msm_dp_display_private *dp;
 
-	if (!msm_dp_display)
+	if (!msm_dp_display || !msm_dp_display->power_on)
 		return;
 
 	dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
@@ -1761,14 +1838,21 @@ void msm_dp_bridge_atomic_enable(struct drm_bridge *drm_bridge,
 		msm_dp_hpd_plug_handle(msm_dp_display, 0);
 
 	mutex_lock(&msm_dp_display->event_mutex);
-	if (pm_runtime_resume_and_get(&dp->pdev->dev)) {
-		DRM_ERROR("failed to pm_runtime_resume\n");
-		mutex_unlock(&msm_dp_display->event_mutex);
-		return;
+	if (!msm_dp_display->bridge_pm_active) {
+		if (pm_runtime_resume_and_get(&dp->pdev->dev)) {
+			DRM_ERROR("failed to pm_runtime_resume\n");
+			mutex_unlock(&msm_dp_display->event_mutex);
+			return;
+		}
+		msm_dp_display->bridge_pm_active = true;
 	}
 
 	hpd_state = msm_dp_display->hpd_state;
 	if (hpd_state != ST_DISPLAY_OFF && hpd_state != ST_MAINLINK_READY) {
+		if (msm_dp_display->bridge_pm_active) {
+			msm_dp_display->bridge_pm_active = false;
+			pm_runtime_put_sync(&dp->pdev->dev);
+		}
 		mutex_unlock(&msm_dp_display->event_mutex);
 		return;
 	}
@@ -1776,6 +1860,10 @@ void msm_dp_bridge_atomic_enable(struct drm_bridge *drm_bridge,
 	rc = msm_dp_display_set_mode(dp, &msm_dp_display->msm_dp_mode);
 	if (rc) {
 		DRM_ERROR("Failed to perform a mode set, rc=%d\n", rc);
+		if (msm_dp_display->bridge_pm_active) {
+			msm_dp_display->bridge_pm_active = false;
+			pm_runtime_put_sync(&dp->pdev->dev);
+		}
 		mutex_unlock(&msm_dp_display->event_mutex);
 		return;
 	}
@@ -1783,6 +1871,9 @@ void msm_dp_bridge_atomic_enable(struct drm_bridge *drm_bridge,
 	hpd_state =  msm_dp_display->hpd_state;
 
 	if (hpd_state == ST_DISPLAY_OFF) {
+		msm_dp_ctrl_enable_irq(msm_dp_display->ctrl);
+		msm_dp_aux_init(msm_dp_display->aux);
+		msm_dp_aux_enable_xfers(msm_dp_display->aux, true);
 		msm_dp_display_host_phy_init(msm_dp_display);
 		force_link_train = true;
 	}
@@ -1854,13 +1945,17 @@ void msm_dp_bridge_atomic_post_disable(struct drm_bridge *drm_bridge,
 	if (hpd_state == ST_DISCONNECT_PENDING) {
 		/* completed disconnection */
 		msm_dp_display->hpd_state = ST_DISCONNECTED;
+		msm_dp_display->disconnect_wait_cnt = 0;
 	} else {
 		msm_dp_display->hpd_state = ST_DISPLAY_OFF;
 	}
 
 	drm_dbg_dp(dp->drm_dev, "type=%d Done\n", dp->connector_type);
 
-	pm_runtime_put_sync(&dp->pdev->dev);
+	if (msm_dp_display->bridge_pm_active) {
+		msm_dp_display->bridge_pm_active = false;
+		pm_runtime_put_sync(&dp->pdev->dev);
+	}
 	mutex_unlock(&msm_dp_display->event_mutex);
 }
 
@@ -1904,6 +1999,12 @@ void msm_dp_bridge_mode_set(struct drm_bridge *drm_bridge,
 		msm_dp_display->msm_dp_mode.dsc_en = false;
 
 	if (msm_dp_display->msm_dp_mode.dsc_en) {
+		msm_dp_display->msm_dp_mode.v_active_low = false;
+		msm_dp_display->msm_dp_mode.h_active_low = false;
+		msm_dp_display->msm_dp_mode.drm_mode.flags &=
+			~(DRM_MODE_FLAG_NHSYNC | DRM_MODE_FLAG_NVSYNC);
+		msm_dp_display->msm_dp_mode.drm_mode.flags |=
+			DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC;
 		msm_dp_display->msm_dp_mode.bpc =
 			msm_dp_panel->dsc.bits_per_component;
 		msm_dp_display->msm_dp_mode.bpp = 24;
@@ -1982,6 +2083,7 @@ void msm_dp_bridge_hpd_notify(struct drm_bridge *bridge,
 
 	if (!msm_dp_display->link_ready && status == connector_status_connected)
 		msm_dp_add_event(dp, EV_HPD_PLUG_INT, 0, 0);
-	else if (msm_dp_display->link_ready && status == connector_status_disconnected)
+	else if ((msm_dp_display->link_ready || dp->hpd_state != ST_DISCONNECTED) &&
+		 status == connector_status_disconnected)
 		msm_dp_add_event(dp, EV_HPD_UNPLUG_INT, 0, 0);
 }

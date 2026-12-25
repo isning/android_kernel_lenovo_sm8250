@@ -57,8 +57,14 @@ static int msm_dp_bridge_atomic_check(struct drm_bridge *bridge,
 	 * disabled by the hardware and thus all access to it should be forbidden.
 	 * After that this piece of code can be removed.
 	 */
-	if (bridge->ops & DRM_BRIDGE_OP_HPD)
-		return (dp->link_ready) ? 0 : -ENOTCONN;
+	if (bridge->ops & DRM_BRIDGE_OP_HPD) {
+		if (crtc_state && crtc_state->active && !dp->link_ready)
+			return -ENOTCONN;
+	}
+
+	if (crtc_state && crtc_state->enable)
+		msm_dp_bridge_adjust_dsc_mode(dp, &crtc_state->adjusted_mode,
+					      conn_state);
 
 	return 0;
 }

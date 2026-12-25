@@ -7,6 +7,7 @@
 
 #include <dt-bindings/arm/qcom,ids.h>
 #include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interconnect/qcom,icc.h>
 #include <dt-bindings/sound/qcom,q6afe.h>
 #include <dt-bindings/sound/qcom,q6asm.h>
 #include <dt-bindings/clock/qcom,camcc-sm8250.h>
@@ -691,11 +692,44 @@
 };
 
 &gpu {
+	interconnects = <&gem_noc MASTER_GRAPHICS_3D QCOM_ICC_TAG_ALWAYS
+			 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ALWAYS>;
+	interconnect-names = "gfx-mem";
 	status = "okay";
 
 	zap-shader {
 		memory-region = <&gpu_mem>;
 		firmware-name = "qcom/sm8250/LENOVO/J716F/a650_zap.mbn";
+	};
+};
+
+&gpu_opp_table {
+	opp-670000000 {
+		opp-peak-kBps = <10944000>;
+	};
+
+	opp-587000000 {
+		opp-peak-kBps = <8368000>;
+	};
+
+	opp-525000000 {
+		opp-peak-kBps = <7216000>;
+	};
+
+	opp-490000000 {
+		opp-peak-kBps = <6220000>;
+	};
+
+	opp-441600000 {
+		opp-peak-kBps = <5412000>;
+	};
+
+	opp-400000000 {
+		opp-peak-kBps = <4068000>;
+	};
+
+	opp-305000000 {
+		opp-peak-kBps = <3072000>;
 	};
 };
 
@@ -751,6 +785,12 @@
 		vcc-supply = <&vreg_l16a_3p3>;
 		retimer-switch;
 		orientation-switch;
+
+		/* Stock Lenovo TB-J716F redriver@19 [USB CH_A..D, DP CH_A..D] 8.1 Gbps HBR3 calibration */
+		eq = /bits/ 8 <0x04 0x04 0x04 0x04 0x04 0x06 0x06 0x04>;
+		flat-gain = /bits/ 8 <0x03 0x01 0x01 0x03 0x00 0x03 0x03 0x00>;
+		output-comp = /bits/ 8 <0x03 0x03 0x03 0x03 0x03 0x03 0x03 0x03>;
+		loss-match = /bits/ 8 <0x01 0x03 0x03 0x01 0x03 0x03 0x03 0x03>;
 
 		ports {
 			#address-cells = <1>;
@@ -2682,6 +2722,12 @@
 
 	opp-690000000 {
 		opp-hz = /bits/ 64 <690000000>;
+		required-opps = <&rpmhpd_opp_turbo_l1>;
+	};
+};
+
+&dp_opp_table {
+	opp-810000000 {
 		required-opps = <&rpmhpd_opp_turbo_l1>;
 	};
 };

@@ -193,12 +193,6 @@ bool msm_dp_panel_is_dsc_mode(const struct msm_dp_panel *msm_dp_panel,
 			msm_dp_panel->link_info.rate * 8;
 	dsc_bpc = msm_dp_panel_get_dsc_bpc(msm_dp_panel, target_bpc);
 
-	/*
-	 * Use uncompressed output whenever the requested bpc (30 bpp at 10 bpc
-	 * up to 4K@96Hz, or 24 bpp at 8 bpc up to 4K@120Hz on 4-lane HBR3) fits
-	 * within the active link; enable 8.0 bpp DSC (3.75:1 at 10 bpc or 3:1
-	 * at 8 bpc) + FEC whenever uncompressed bandwidth exceeds link capacity.
-	 */
 	return (u64)mode_pclk_khz * (dsc_bpc * 3) > data_rate_khz;
 }
 
@@ -329,7 +323,7 @@ static u32 msm_dp_panel_get_supported_bpp(struct msm_dp_panel *msm_dp_panel,
 	data_rate_khz = link_info->num_lanes * link_info->rate * 8;
 
 	do {
-		if (mode_pclk_khz * bpp <= data_rate_khz)
+		if ((u64)mode_pclk_khz * bpp <= data_rate_khz)
 			return bpp;
 		bpp -= 6;
 	} while (bpp > min_supported_bpp);

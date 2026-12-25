@@ -333,6 +333,12 @@ void msm_dp_audio_shutdown(struct drm_bridge *bridge,
 		return;
 
 	msm_dp_audio_enable(audio, false);
+	{
+		u32 sdp_cfg = msm_dp_read_link(audio, MMSS_DP_SDP_CFG);
+
+		sdp_cfg &= ~(BIT(1) | BIT(2) | BIT(5) | BIT(6) | BIT(20));
+		msm_dp_write_link(audio, MMSS_DP_SDP_CFG, sdp_cfg);
+	}
 	/* signal the dp display to safely shutdown clocks */
 	msm_dp_display_signal_audio_complete(msm_dp_display);
 }

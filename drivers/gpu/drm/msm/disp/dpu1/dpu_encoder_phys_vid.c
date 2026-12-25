@@ -334,7 +334,8 @@ static void dpu_encoder_phys_vid_setup_timing_engine(
 
 	spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
 
-	programmable_fetch_config(phys_enc, &timing_params);
+	if (phys_enc->hw_intf->cap->type != INTF_DP)
+		programmable_fetch_config(phys_enc, &timing_params);
 }
 
 static void dpu_encoder_phys_vid_vblank_irq(void *arg)

@@ -15,6 +15,7 @@
 #include "dpu_kms.h"
 #include "dpu_trace.h"
 #include "dpu_crtc.h"
+#include "dpu_encoder.h"
 #include "dpu_core_perf.h"
 
 /**
@@ -88,6 +89,7 @@ static u64 _dpu_core_perf_calc_clk(const struct dpu_perf_cfg *perf_cfg,
 		struct drm_crtc *crtc, struct drm_crtc_state *state)
 {
 	struct dpu_crtc_state *dpu_cstate = to_dpu_crtc_state(state);
+	struct drm_encoder *encoder;
 	struct drm_plane *plane;
 	struct dpu_plane_state *pstate;
 	struct drm_display_mode *mode;
@@ -98,6 +100,16 @@ static u64 _dpu_core_perf_calc_clk(const struct dpu_perf_cfg *perf_cfg,
 	mode_clk = (u64)mode->vtotal * mode->hdisplay * drm_mode_vrefresh(mode);
 	if (dpu_cstate->num_mixers > 1)
 		do_div(mode_clk, dpu_cstate->num_mixers);
+
+	/*
+	 * Widebus DisplayPort INTF/DSC logic runs synchronously at mode->clock / 2
+	 * (including HBlank) and shares RPMHPD_MMCX with MDP_CLK; floor mode_clk
+	 * by the Widebus pixel clock so 4K@120/144/160Hz votes TURBO / TURBO_L1.
+	 */
+	drm_for_each_encoder_mask(encoder, crtc->dev, state->encoder_mask) {
+		if (dpu_encoder_is_widebus_enabled(encoder))
+			mode_clk = max_t(u64, mode_clk, (u64)mode->clock * 500ULL);
+	}
 
 	drm_atomic_crtc_for_each_plane(plane, crtc) {
 		pstate = to_dpu_plane_state(plane->state);

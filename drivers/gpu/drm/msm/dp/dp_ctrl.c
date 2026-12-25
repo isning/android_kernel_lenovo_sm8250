@@ -438,10 +438,8 @@ static void msm_dp_ctrl_config_ctrl(struct msm_dp_ctrl_private *ctrl)
 	drm_dbg_dp(ctrl->drm_dev, "DP_CONFIGURATION_CTRL=0x%x\n", config);
 
 	msm_dp_write_link(ctrl, REG_DP_CONFIGURATION_CTRL, config);
-	msm_dp_write_link(ctrl, REG_DP_MAINLINK_CTRL,
-			  msm_dp_read_link(ctrl, REG_DP_MAINLINK_CTRL) |
-			  DP_MAINLINK_FB_BOUNDARY_SEL);
-	msm_dp_write_link(ctrl, REG_DP_MAINLINK_LEVELS, 0x00000a08);
+	if (!(msm_dp_read_link(ctrl, MMSS_DP_AUDIO_CFG) & BIT(0)))
+		msm_dp_write_link(ctrl, REG_DP_MAINLINK_LEVELS, 0x00000a08);
 }
 
 static void msm_dp_ctrl_lane_mapping(struct msm_dp_ctrl_private *ctrl)
@@ -484,6 +482,18 @@ static void msm_dp_ctrl_configure_source_params(struct msm_dp_ctrl_private *ctrl
 
 	drm_dbg_dp(ctrl->drm_dev, "misc settings = 0x%x\n", misc_val);
 	msm_dp_write_link(ctrl, REG_DP_MISC1_MISC0, misc_val);
+
+	/*
+	 * Clear reset-default Audio SDP enable bits (0x00100066) when DP audio
+	 * engine is inactive so SDP arbiter does not reserve HBlank slots for
+	 * unused audio packets alongside DSC PPS and HDR10 SDPs.
+	 */
+	if (!(msm_dp_read_link(ctrl, MMSS_DP_AUDIO_CFG) & BIT(0))) {
+		u32 sdp_cfg = msm_dp_read_link(ctrl, MMSS_DP_SDP_CFG);
+
+		sdp_cfg &= ~(BIT(1) | BIT(2) | BIT(5) | BIT(6) | BIT(20));
+		msm_dp_write_link(ctrl, MMSS_DP_SDP_CFG, sdp_cfg);
+	}
 
 	msm_dp_panel_timing_cfg(ctrl->panel, ctrl->msm_dp_ctrl.wide_bus_en);
 }
@@ -2075,17 +2085,13 @@ static void msm_dp_ctrl_fec_dsc_setup(struct msm_dp_ctrl_private *ctrl)
 	drm_dbg_dp(ctrl->drm_dev, "sink fec status=0x%x\n", fec_sts);
 
 	if (ctrl->panel->msm_dp_mode.dsc_en) {
-		u8 irq_vec = 0, dsc_sts = 0;
+		u8 dsc_sts = 0;
 
 		if (drm_dp_dpcd_readb(ctrl->aux, DP_DSC_STATUS, &dsc_sts) == 1 &&
 		    dsc_sts)
 			drm_dp_dpcd_writeb(ctrl->aux, DP_DSC_STATUS, dsc_sts);
-		if (drm_dp_dpcd_readb(ctrl->aux, DP_DEVICE_SERVICE_IRQ_VECTOR,
-				      &irq_vec) == 1 && irq_vec)
-			drm_dp_dpcd_writeb(ctrl->aux,
-					   DP_DEVICE_SERVICE_IRQ_VECTOR,
-					   irq_vec);
-		drm_dp_dpcd_writeb(ctrl->aux, DP_DSC_ENABLE, DP_DECOMPRESSION_EN);
+		drm_dp_dpcd_writeb(ctrl->aux, DP_DSC_ENABLE,
+				   DP_DECOMPRESSION_EN);
 	}
 }
 
@@ -2778,6 +2784,10 @@ void msm_dp_ctrl_off(struct msm_dp_ctrl *msm_dp_ctrl)
 	msm_dp_ctrl_mainlink_disable(ctrl);
 
 	msm_dp_ctrl_reset(&ctrl->msm_dp_ctrl);
+	if (ctrl->core_clks_on) {
+		msm_dp_ctrl_enable_irq(&ctrl->msm_dp_ctrl);
+		msm_dp_aux_init(ctrl->aux);
+	}
 
 	if (ctrl->stream_clks_on) {
 		clk_disable_unprepare(ctrl->pixel_clk);

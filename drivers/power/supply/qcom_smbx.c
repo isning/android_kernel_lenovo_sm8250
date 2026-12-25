@@ -603,11 +603,6 @@ static int smb_get_prop_status(struct smb_chip *chip, int *val)
 		return 0;
 	}
 
-	if (chip->data->is_smb5 && (stat[1] & SMB5_VBATT_GTET_INHIBIT_BIT)) {
-		*val = POWER_SUPPLY_STATUS_FULL;
-		return 0;
-	}
-
 	stat[0] = stat[0] & BATTERY_CHARGER_STATUS_MASK;
 
 	if (chip->data->is_smb5) {

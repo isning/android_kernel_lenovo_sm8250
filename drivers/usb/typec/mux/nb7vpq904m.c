@@ -10,6 +10,7 @@
 #include <linux/module.h>
 #include <linux/regmap.h>
 #include <linux/bitfield.h>
+#include <linux/of.h>
 #include <linux/of_graph.h>
 #include <drm/bridge/aux-bridge.h>
 #include <linux/usb/typec_dp.h>
@@ -76,23 +77,77 @@ struct nb7vpq904m {
 	enum typec_orientation orientation;
 	unsigned long mode;
 	unsigned int svid;
+
+	/* [0] = USB, [1] = DP across [NB7_CHNA..NB7_CHND] */
+	u8 eq[2][4];
+	u8 out_comp[2][4];
+	u8 flat_gain[2][4];
+	u8 loss_match[2][4];
 };
+
+static void nb7vpq904m_load_tuning_prop(struct device *dev, const char *prop,
+					u8 dst[2][4], u8 max_val)
+{
+	u8 vals[8];
+	int i;
+
+	if (of_property_read_u8_array(dev->of_node, prop, vals, ARRAY_SIZE(vals)))
+		return;
+
+	for (i = 0; i < ARRAY_SIZE(vals); i++) {
+		if (vals[i] > max_val) {
+			dev_warn(dev, "ignoring out-of-range %s[%d]=0x%x\n",
+				 prop, i, vals[i]);
+			return;
+		}
+	}
+
+	memcpy(dst[0], &vals[0], 4);
+	memcpy(dst[1], &vals[4], 4);
+}
+
+static void nb7vpq904m_init_tuning(struct nb7vpq904m *nb7)
+{
+	struct device *dev = &nb7->client->dev;
+	unsigned int ch;
+
+	for (ch = 0; ch < 4; ch++) {
+		bool ad = NB7_IS_CHAN_AD(ch);
+
+		nb7->eq[0][ch] = 0x4;
+		nb7->out_comp[0][ch] = 0x3;
+		nb7->flat_gain[0][ch] = ad ? 0x3 : 0x1;
+		nb7->loss_match[0][ch] = ad ? 0x1 : 0x3;
+
+		nb7->eq[1][ch] = ad ? 0x6 : 0x4;
+		nb7->out_comp[1][ch] = 0x3;
+		nb7->flat_gain[1][ch] = ad ? 0x2 : 0x1;
+		nb7->loss_match[1][ch] = 0x3;
+	}
+
+	nb7vpq904m_load_tuning_prop(dev, "eq", nb7->eq, 0x7);
+	nb7vpq904m_load_tuning_prop(dev, "flat-gain", nb7->flat_gain, 0x3);
+	nb7vpq904m_load_tuning_prop(dev, "output-comp", nb7->out_comp, 0x3);
+	nb7vpq904m_load_tuning_prop(dev, "loss-match", nb7->loss_match, 0x3);
+
+	dev_info(dev,
+		 "DP tuning eq=[%u,%u,%u,%u] flat_gain=[%u,%u,%u,%u] out_comp=[%u,%u,%u,%u] loss_match=[%u,%u,%u,%u]\n",
+		 nb7->eq[1][0], nb7->eq[1][1], nb7->eq[1][2], nb7->eq[1][3],
+		 nb7->flat_gain[1][0], nb7->flat_gain[1][1],
+		 nb7->flat_gain[1][2], nb7->flat_gain[1][3],
+		 nb7->out_comp[1][0], nb7->out_comp[1][1],
+		 nb7->out_comp[1][2], nb7->out_comp[1][3],
+		 nb7->loss_match[1][0], nb7->loss_match[1][1],
+		 nb7->loss_match[1][2], nb7->loss_match[1][3]);
+}
 
 static void nb7vpq904m_set_channel(struct nb7vpq904m *nb7, unsigned int channel, bool dp)
 {
-	u8 eq, out_comp, flat_gain, loss_match;
-
-	if (dp) {
-		eq = NB7_IS_CHAN_AD(channel) ? 0x6 : 0x4;
-		out_comp = 0x3;
-		flat_gain = NB7_IS_CHAN_AD(channel) ? 0x2 : 0x1;
-		loss_match = 0x3;
-	} else {
-		eq = 0x4;
-		out_comp = 0x3;
-		flat_gain = NB7_IS_CHAN_AD(channel) ? 0x3 : 0x1;
-		loss_match = NB7_IS_CHAN_AD(channel) ? 0x1 : 0x3;
-	}
+	unsigned int row = dp ? 1 : 0;
+	u8 eq = nb7->eq[row][channel];
+	u8 out_comp = nb7->out_comp[row][channel];
+	u8 flat_gain = nb7->flat_gain[row][channel];
+	u8 loss_match = nb7->loss_match[row][channel];
 
 	regmap_update_bits(nb7->regmap, EQ_SETTING_REG(channel),
 			   EQ_SETTING_MASK, FIELD_PREP(EQ_SETTING_MASK, eq));
@@ -433,6 +488,8 @@ static int nb7vpq904m_probe(struct i2c_client *client)
 	ret = nb7vpq904m_parse_data_lanes_mapping(nb7);
 	if (ret)
 		goto err_mux_put;
+
+	nb7vpq904m_init_tuning(nb7);
 
 	ret = regulator_enable(nb7->vcc_supply);
 	if (ret)
