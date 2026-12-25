@@ -3402,6 +3402,8 @@ int camss_enable_clocks(int nclocks, struct camss_clock *clock,
 	int i;
 
 	for (i = 0; i < nclocks; i++) {
+		if (clock[i].name && !strcmp(clock[i].name, "camnoc_axi"))
+			clk_set_min_rate(clock[i].clk, 150000000);
 		ret = clk_prepare_enable(clock[i].clk);
 		if (ret) {
 			dev_err(dev, "clock enable failed: %d\n", ret);

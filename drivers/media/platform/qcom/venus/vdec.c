@@ -22,6 +22,9 @@
 #include "vdec.h"
 #include "pm_helpers.h"
 
+static bool visible_capture_sizeimage;
+module_param(visible_capture_sizeimage, bool, 0644);
+
 /*
  * Three resons to keep MPLANE formats (despite that the number of planes
  * currently is one):
@@ -228,6 +231,10 @@ vdec_try_fmt_common(struct venus_inst *inst, struct v4l2_format *f)
 			stride *= 2;
 
 		pfmt[0].sizeimage = szimage;
+		if (visible_capture_sizeimage && (pixmp->pixelformat == V4L2_PIX_FMT_NV12 || pixmp->pixelformat == V4L2_PIX_FMT_NV21)) {
+			unsigned int plane_stride = ALIGN(pixmp->width, 128);
+			pfmt[0].sizeimage = plane_stride * ALIGN(pixmp->height, 32) + plane_stride * ALIGN((pixmp->height + 1) >> 1, 16);
+		}
 		pfmt[0].bytesperline = ALIGN(stride, 128);
 	} else {
 		pfmt[0].sizeimage = clamp_t(u32, pfmt[0].sizeimage, 0, SZ_8M);
@@ -573,7 +580,7 @@ vdec_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_cmd *cmd)
 		 * avoids misapplying this quirk and breaking VP9 decode on SC7280.
 		 */
 
-		if (IS_IRIS2(inst->core) && is_fw_rev_or_older(inst->core, 1, 0, 87))
+		if (IS_IRIS2(inst->core) && is_fw_rev_or_older(inst->core, 1, 0, 93))
 			fdata.device_addr = 0;
 		else
 			fdata.device_addr = 0xdeadb000;

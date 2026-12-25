@@ -519,6 +519,10 @@ session_process_buf(struct venus_inst *inst, struct vb2_v4l2_buffer *vbuf)
 		if (vbuf->flags & V4L2_BUF_FLAG_LAST || !fdata.filled_len)
 			fdata.flags |= HFI_BUFFERFLAG_EOS;
 
+		if (!fdata.filled_len && IS_IRIS2(inst->core) &&
+		    is_fw_rev_or_older(inst->core, 1, 0, 93))
+			fdata.device_addr = 0;
+
 		if (inst->session_type == VIDC_SESSION_TYPE_DEC)
 			put_ts_metadata(inst, vbuf);
 
