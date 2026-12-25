@@ -1367,10 +1367,67 @@ static const struct v4l2_subdev_video_ops ov13b10_video_ops = {
 	.s_stream = ov13b10_set_stream,
 };
 
+#define OV13B10_NATIVE_WIDTH		4224
+#define OV13B10_NATIVE_HEIGHT		3136
+#define OV13B10_PIXEL_ARRAY_LEFT	8
+#define OV13B10_PIXEL_ARRAY_TOP		8
+#define OV13B10_PIXEL_ARRAY_WIDTH	4208
+#define OV13B10_PIXEL_ARRAY_HEIGHT	3120
+
+static int ov13b10_get_selection(struct v4l2_subdev *sd,
+				 struct v4l2_subdev_state *sd_state,
+				 struct v4l2_subdev_selection *sel)
+{
+	struct ov13b10 *ov13b = to_ov13b10(sd);
+	const struct ov13b10_mode *mode;
+	u32 scale = 1;
+	u32 crop_w, crop_h;
+
+	if (sel->pad)
+		return -EINVAL;
+
+	switch (sel->target) {
+	case V4L2_SEL_TGT_NATIVE_SIZE:
+		sel->r.left = 0;
+		sel->r.top = 0;
+		sel->r.width = OV13B10_NATIVE_WIDTH;
+		sel->r.height = OV13B10_NATIVE_HEIGHT;
+		return 0;
+
+	case V4L2_SEL_TGT_CROP_BOUNDS:
+	case V4L2_SEL_TGT_CROP_DEFAULT:
+		sel->r.left = OV13B10_PIXEL_ARRAY_LEFT;
+		sel->r.top = OV13B10_PIXEL_ARRAY_TOP;
+		sel->r.width = OV13B10_PIXEL_ARRAY_WIDTH;
+		sel->r.height = OV13B10_PIXEL_ARRAY_HEIGHT;
+		return 0;
+
+	case V4L2_SEL_TGT_CROP:
+		mutex_lock(&ov13b->mutex);
+		mode = ov13b->cur_mode;
+		if (mode->width <= 1364)
+			scale = 3;
+		else if (mode->width <= 2104)
+			scale = 2;
+		crop_w = min_t(u32, mode->width * scale, OV13B10_PIXEL_ARRAY_WIDTH);
+		crop_h = min_t(u32, mode->height * scale, OV13B10_PIXEL_ARRAY_HEIGHT);
+		sel->r.left = (OV13B10_NATIVE_WIDTH - crop_w) / 2;
+		sel->r.top = (OV13B10_NATIVE_HEIGHT - crop_h) / 2;
+		sel->r.width = crop_w;
+		sel->r.height = crop_h;
+		mutex_unlock(&ov13b->mutex);
+		return 0;
+
+	default:
+		return -EINVAL;
+	}
+}
+
 static const struct v4l2_subdev_pad_ops ov13b10_pad_ops = {
 	.enum_mbus_code = ov13b10_enum_mbus_code,
 	.get_fmt = ov13b10_get_pad_format,
 	.set_fmt = ov13b10_set_pad_format,
+	.get_selection = ov13b10_get_selection,
 	.enum_frame_size = ov13b10_enum_frame_size,
 };
 

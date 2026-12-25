@@ -136,6 +136,12 @@
 			no-map;
 		};
 
+		cont_splash_mem: framebuffer@9c000000 {
+			reg = <0x0 0x9c000000 0x0 0x2300000>;
+			no-map;
+			iommu-addresses = <&mdss 0x0 0x9c000000 0x0 0x2300000>;
+		};
+
 		ramoops@1ff800000 {
 			compatible = "ramoops";
 			reg = <0x1 0xff800000 0x0 0x800000>;
@@ -2443,6 +2449,7 @@
  * vendor dtbo.
  */
 &mdss {
+	memory-region = <&cont_splash_mem>;
 	status = "okay";
 };
 
