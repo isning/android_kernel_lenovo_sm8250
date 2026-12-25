@@ -246,9 +246,80 @@ u32 msm_dp_panel_get_mode_bpp(struct msm_dp_panel *msm_dp_panel,
 	return bpp;
 }
 
+/*
+ * SM8250 DPU 6.0 pairs two Layer Mixers at max 460 MHz MDP_CLK (1.05x factor ->
+ * 876.19 MHz max pixel clock), which prunes 3840x2160@120/144/160Hz EDID modes.
+ * Many 4K high-refresh Adaptive-Sync DP 1.4 HBR3 monitors only list 60Hz and
+ * >=120Hz discrete 4K timings in EDID/DisplayID despite supporting continuous
+ * 48..160Hz refresh. Clone the sink's native 4K>=120Hz reduced-blanking timing
+ * at 100Hz (99.5Hz @ 876.00 MHz, 8bpc), 96Hz (10bpc), and 90Hz (10bpc, matching
+ * 90Hz internal OLED) while keeping 60Hz as the preferred default mode.
+ */
+static int msm_dp_panel_add_sub120_4k_modes(struct msm_dp_panel *msm_dp_panel,
+					    struct drm_connector *connector)
+{
+	static const unsigned int target_vrefresh[] = { 100, 96, 90 };
+	const struct drm_monitor_range_info *range =
+		&connector->display_info.monitor_range;
+	const struct drm_display_mode *tmpl = NULL, *m;
+	u64 total_px;
+	int i, added = 0;
+
+	if (msm_dp_panel->link_info.num_lanes < 4 ||
+	    msm_dp_panel->link_info.rate < 810000)
+		return 0;
+
+	if (!range->min_vfreq || range->min_vfreq > 90 || range->max_vfreq < 100)
+		return 0;
+
+	list_for_each_entry(m, &connector->probed_modes, head) {
+		int vref;
+
+		if (m->hdisplay != 3840 || m->vdisplay != 2160 ||
+		    (m->flags & DRM_MODE_FLAG_INTERLACE))
+			continue;
+
+		vref = drm_mode_vrefresh(m);
+		if (vref >= 85 && vref <= 105)
+			return 0;
+
+		if (vref >= 120 && (!tmpl || m->htotal * m->vtotal <
+				    tmpl->htotal * tmpl->vtotal))
+			tmpl = m;
+	}
+
+	if (!tmpl)
+		return 0;
+
+	total_px = (u64)tmpl->htotal * tmpl->vtotal;
+	for (i = 0; i < ARRAY_SIZE(target_vrefresh); i++) {
+		struct drm_display_mode *mode;
+		u32 pclk = DIV_ROUND_CLOSEST_ULL(total_px * target_vrefresh[i],
+						 1000);
+
+		/* Clamp 100Hz target inside SM8250 460 MHz dual-LM 876.19 MHz cap */
+		if (pclk > 876000)
+			pclk = 876000;
+
+		mode = drm_mode_duplicate(connector->dev, tmpl);
+		if (!mode)
+			continue;
+
+		mode->clock = pclk;
+		mode->type = DRM_MODE_TYPE_DRIVER;
+		drm_mode_set_name(mode);
+		drm_mode_probed_add(connector, mode);
+		added++;
+	}
+
+	return added;
+}
+
 int msm_dp_panel_get_modes(struct msm_dp_panel *msm_dp_panel,
 	struct drm_connector *connector)
 {
+	int cnt;
+
 	if (!msm_dp_panel) {
 		DRM_ERROR("invalid input\n");
 		return -EINVAL;
@@ -256,7 +327,9 @@ int msm_dp_panel_get_modes(struct msm_dp_panel *msm_dp_panel,
 
 	if (msm_dp_panel->drm_edid) {
 		drm_edid_connector_update(connector, msm_dp_panel->drm_edid);
-		return drm_edid_connector_add_modes(connector);
+		cnt = drm_edid_connector_add_modes(connector);
+		cnt += msm_dp_panel_add_sub120_4k_modes(msm_dp_panel, connector);
+		return cnt;
 	}
 
 	return 0;
