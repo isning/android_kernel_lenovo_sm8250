@@ -90,9 +90,15 @@ struct dwc3_qcom {
 	enum usb_dr_mode	mode;
 	bool			is_suspended;
 	bool			pm_suspended;
+	bool			use_utmi_clk;
+	bool			vbus_override;
 	struct icc_path		*icc_path_ddr;
 	struct icc_path		*icc_path_apps;
 };
+
+static DEFINE_MUTEX(dwc3_qcom_utmi_lock);
+static struct dwc3_qcom *dwc3_qcom_utmi_inst;
+static bool dwc3_qcom_want_utmi_clk;
 
 static inline void dwc3_qcom_setbits(void __iomem *base, u32 offset, u32 val)
 {
@@ -120,6 +126,7 @@ static inline void dwc3_qcom_clrbits(void __iomem *base, u32 offset, u32 val)
 
 static void dwc3_qcom_vbus_override_enable(struct dwc3_qcom *qcom, bool enable)
 {
+	qcom->vbus_override = enable;
 	if (enable) {
 		dwc3_qcom_setbits(qcom->qscratch_base, QSCRATCH_SS_PHY_CTRL,
 				  LANE0_PWR_PRESENT);
@@ -493,6 +500,24 @@ static int dwc3_qcom_resume(struct dwc3_qcom *qcom, bool wakeup)
 	}
 
 	qcom->is_suspended = false;
+	{
+		guard(mutex)(&dwc3_qcom_utmi_lock);
+		dwc3_qcom_vbus_override_enable(qcom, qcom->vbus_override);
+		if (qcom->use_utmi_clk) {
+			dwc3_qcom_setbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
+					  PIPE_UTMI_CLK_DIS);
+			usleep_range(100, 1000);
+			dwc3_qcom_setbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
+					  PIPE_UTMI_CLK_SEL | PIPE3_PHYSTATUS_SW);
+			usleep_range(100, 1000);
+			dwc3_qcom_clrbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
+					  PIPE_UTMI_CLK_DIS);
+		} else {
+			dwc3_qcom_clrbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
+					  PIPE_UTMI_CLK_SEL | PIPE3_PHYSTATUS_SW |
+					  PIPE_UTMI_CLK_DIS);
+		}
+	}
 
 	return 0;
 }
@@ -516,22 +541,45 @@ static irqreturn_t qcom_dwc3_resume_irq(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
-static void dwc3_qcom_select_utmi_clk(struct dwc3_qcom *qcom)
+static void dwc3_qcom_apply_utmi_clk(struct dwc3_qcom *qcom, bool use_utmi)
 {
-	/* Configure dwc3 to use UTMI clock as PIPE clock not present */
+	if (!qcom || !qcom->qscratch_base || qcom->is_suspended)
+		return;
+
+	/* Gate PIPE/UTMI mux while switching clock source for DWC3 core */
 	dwc3_qcom_setbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
 			  PIPE_UTMI_CLK_DIS);
 
 	usleep_range(100, 1000);
 
-	dwc3_qcom_setbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
-			  PIPE_UTMI_CLK_SEL | PIPE3_PHYSTATUS_SW);
+	if (use_utmi)
+		dwc3_qcom_setbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
+				  PIPE_UTMI_CLK_SEL | PIPE3_PHYSTATUS_SW);
+	else
+		dwc3_qcom_clrbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
+				  PIPE_UTMI_CLK_SEL | PIPE3_PHYSTATUS_SW);
 
 	usleep_range(100, 1000);
 
 	dwc3_qcom_clrbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
 			  PIPE_UTMI_CLK_DIS);
 }
+
+void dwc3_qcom_legacy_set_utmi_clk(bool use_utmi)
+{
+	guard(mutex)(&dwc3_qcom_utmi_lock);
+
+	dwc3_qcom_want_utmi_clk = use_utmi;
+	if (!dwc3_qcom_utmi_inst)
+		return;
+
+	if (dwc3_qcom_utmi_inst->use_utmi_clk == use_utmi)
+		return;
+
+	dwc3_qcom_utmi_inst->use_utmi_clk = use_utmi;
+	dwc3_qcom_apply_utmi_clk(dwc3_qcom_utmi_inst, use_utmi);
+}
+EXPORT_SYMBOL_GPL(dwc3_qcom_legacy_set_utmi_clk);
 
 static int dwc3_qcom_request_irq(struct dwc3_qcom *qcom, int irq,
 				 const char *name)
@@ -792,13 +840,19 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 	 */
 	ignore_pipe_clk = device_property_read_bool(dev,
 				"qcom,select-utmi-as-pipe-clk");
-	if (ignore_pipe_clk)
-		dwc3_qcom_select_utmi_clk(qcom);
+	qcom->is_suspended = false;
+	{
+		guard(mutex)(&dwc3_qcom_utmi_lock);
+		dwc3_qcom_utmi_inst = qcom;
+		qcom->use_utmi_clk = ignore_pipe_clk || dwc3_qcom_want_utmi_clk;
+		if (qcom->use_utmi_clk)
+			dwc3_qcom_apply_utmi_clk(qcom, true);
+	}
 
 	ret = dwc3_qcom_of_register_core(pdev);
 	if (ret) {
 		dev_err(dev, "failed to register DWC3 Core, err=%d\n", ret);
-		goto clk_disable;
+		goto clear_utmi_inst;
 	}
 
 	ret = dwc3_qcom_interconnect_init(qcom);
@@ -832,6 +886,12 @@ interconnect_exit:
 depopulate:
 	of_platform_depopulate(&pdev->dev);
 	platform_device_put(qcom->dwc3);
+clear_utmi_inst:
+	{
+		guard(mutex)(&dwc3_qcom_utmi_lock);
+		if (dwc3_qcom_utmi_inst == qcom)
+			dwc3_qcom_utmi_inst = NULL;
+	}
 clk_disable:
 	for (i = qcom->num_clocks - 1; i >= 0; i--) {
 		clk_disable_unprepare(qcom->clks[i]);
@@ -848,6 +908,12 @@ static void dwc3_qcom_remove(struct platform_device *pdev)
 	struct dwc3_qcom *qcom = platform_get_drvdata(pdev);
 	struct device *dev = &pdev->dev;
 	int i;
+
+	{
+		guard(mutex)(&dwc3_qcom_utmi_lock);
+		if (dwc3_qcom_utmi_inst == qcom)
+			dwc3_qcom_utmi_inst = NULL;
+	}
 
 	of_platform_depopulate(&pdev->dev);
 	platform_device_put(qcom->dwc3);

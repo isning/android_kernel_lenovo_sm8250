@@ -34,6 +34,7 @@ static const struct regulator_ops qcom_usb_vbus_reg_ops = {
 
 static struct regulator_desc qcom_usb_vbus_rdesc = {
 	.name = "usb_vbus",
+	.supply_name = "vin",
 	.ops = &qcom_usb_vbus_reg_ops,
 	.owner = THIS_MODULE,
 	.type = REGULATOR_VOLTAGE,

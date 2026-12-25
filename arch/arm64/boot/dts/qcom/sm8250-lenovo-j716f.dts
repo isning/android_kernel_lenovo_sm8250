@@ -50,6 +50,18 @@
 	 * Stock DT: IRQ 23, reset 22, external enable 100, RPMh ldoc10.
 	 * The reset line is physically active-low: low for 3 ms, then high.
 	 */
+	vdd_5v_boost: regulator-5v-boost {
+		/* Shared 5V boost enable (qcom,boost_en = PM8150B GPIO 2) for Type-C OTG VBUS & Pogo keyboard */
+		compatible = "regulator-fixed";
+		regulator-name = "vdd_5v_boost";
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+		vin-supply = <&vph_pwr>;
+		gpio = <&pm8150b_gpios 2 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <2000>;
+	};
+
 	vdd_tof: regulator-vdd-tof {
 		compatible = "regulator-fixed";
 		regulator-name = "vdd_tof";
@@ -2411,6 +2423,7 @@
 	dr_mode = "otg";
 	usb-role-switch;
 	role-switch-default-mode = "peripheral";
+	snps,dis_u3_susphy_quirk;
 };
 
 &usb_1_dwc3_hs_out {
@@ -2568,6 +2581,7 @@
 &pm8150b_vbus {
 	regulator-min-microamp = <500000>;
 	regulator-max-microamp = <3000000>;
+	vin-supply = <&vdd_5v_boost>;
 	status = "okay";
 };
 
@@ -2612,7 +2626,7 @@
 	power-supplies = <&pm8150b_typec>;
 	pogo-pwr-gpios = <&tlmm 25 GPIO_ACTIVE_HIGH>;
 	pogo-en-gpios = <&tlmm 65 GPIO_ACTIVE_HIGH>;
-	pogo-boost-gpios = <&pm8150b_gpios 2 GPIO_ACTIVE_HIGH>;
+	pogo-boost-supply = <&vdd_5v_boost>;
 	pogo-det-gpios = <&tlmm 24 GPIO_ACTIVE_LOW>;
 	pinctrl-names = "default";
 	pinctrl-0 = <&mcu_pwr_default &pogo_en_default &pogo_det_default>;

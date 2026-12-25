@@ -21,6 +21,7 @@
 #include <linux/pm_wakeirq.h>
 #include <linux/of.h>
 #include <linux/power_supply.h>
+#include <linux/regulator/consumer.h>
 #include <linux/regmap.h>
 #include <linux/types.h>
 #include <linux/workqueue.h>
@@ -194,7 +195,7 @@
 #define SMB5_BAT_TEMP_STATUS_TOO_HOT_BIT		BIT(3)
 #define SMB5_BAT_TEMP_STATUS_TOO_COLD_BIT		BIT(2)
 #define SMB5_CHARGE_RCHG_SOC_THRESHOLD_CFG		0x07D
-#define SMB5_JEITA_EN_BIT				BIT(0)
+#define SMB5_JEITA_EN_MASK				GENMASK(3, 0)
 #define SMB5_ICL_STATUS					0x107
 #define SMB5_AICL_STATUS				0x108
 #define SMB5_POWER_PATH_STATUS				0x10B
@@ -202,7 +203,12 @@
 #define SMB5_USBIN_SUSPEND_BIT				BIT(0)
 #define SMB5_USBIN_ADAPTER_ALLOW_CFG			0x360
 #define SMB5_USBIN_ADAPTER_ALLOW_MASK			GENMASK(3, 0)
-#define SMB5_USBIN_ADAPTER_ALLOW_5V_TO_9V		0x7
+#define SMB5_USBIN_ADAPTER_ALLOW_5V_TO_9V		0x8
+#define SMB5_USBIN_ADAPTER_ALLOW_5V_TO_12V		0xc
+#define SMB5_AICL_CMD					0x644
+#define SMB5_RERUN_AICL_BIT				BIT(0)
+#define SMB5_USBIN_AICL_OPTIONS_CFG			0x380
+#define SMB5_USBIN_AICL_PERIODIC_RERUN_EN_BIT		BIT(4)
 #define SMB5_BC1P2_SRC_DETECT_BIT			BIT(3)
 
 #define CMD_APSD					0x341
@@ -379,7 +385,7 @@
 #define SMB5_FLOAT_VOLTAGE_MIN_UV			3600000
 #define SMB5_FLOAT_VOLTAGE_MAX_UV			4790000
 #define SMB5_FLOAT_VOLTAGE_STEP_UV			10000
-#define SMB5_SAFE_MAX_FCC_UA				3000000
+#define SMB5_SAFE_MAX_FCC_UA				4200000
 
 struct smb_chip_data {
 	const char *name;
@@ -443,6 +449,9 @@ struct smb_chip {
 	struct gpio_desc *pogo_pwr_gpio;
 	struct gpio_desc *pogo_en_gpio;
 	struct gpio_desc *pogo_boost_gpio;
+	struct regulator *pogo_boost_supply;
+	bool pogo_boost_enabled;
+	struct mutex pogo_lock;
 	struct gpio_desc *pogo_det_gpio;
 	bool no_batt_therm;
 };
@@ -508,7 +517,7 @@ static int smb_get_tcpm_pd_current(struct smb_chip *chip, unsigned int *current_
 	    online.intval &&
 	    !power_supply_get_property(tcpm_psy, POWER_SUPPLY_PROP_CURRENT_MAX, &cmax) &&
 	    cmax.intval > 0) {
-		*current_ua = clamp_t(unsigned int, cmax.intval, SDP_CURRENT_UA, 3000000);
+		*current_ua = clamp_t(unsigned int, cmax.intval, SDP_CURRENT_UA, 4200000);
 		rc = 0;
 	}
 
@@ -601,6 +610,28 @@ static int smb_get_prop_status(struct smb_chip *chip, int *val)
 
 	stat[0] = stat[0] & BATTERY_CHARGER_STATUS_MASK;
 
+	if (chip->data->is_smb5) {
+		switch (stat[0]) {
+		case 1: /* SMB5_TRICKLE_CHARGE */
+		case 2: /* SMB5_PRE_CHARGE */
+		case 3: /* SMB5_FULLON_CHARGE */
+		case 4: /* SMB5_TAPER_CHARGE */
+			*val = POWER_SUPPLY_STATUS_CHARGING;
+			return rc;
+		case 0: /* SMB5_INHIBIT_CHARGE */
+		case 5: /* SMB5_TERMINATE_CHARGE */
+			*val = POWER_SUPPLY_STATUS_FULL;
+			return rc;
+		case 6: /* SMB5_PAUSE_CHARGE */
+		case 7: /* SMB5_DISABLE_CHARGE */
+			*val = POWER_SUPPLY_STATUS_NOT_CHARGING;
+			return rc;
+		default:
+			*val = POWER_SUPPLY_STATUS_UNKNOWN;
+			return rc;
+		}
+	}
+
 	switch (stat[0]) {
 	case TRICKLE_CHARGE:
 	case PRE_CHARGE:
@@ -691,8 +722,9 @@ static void smb_status_change_work(struct work_struct *work)
 	}
 
 	if (rc < 0) {
-		if (current_ua >= SDP_CURRENT_UA) {
-			smb_set_current_limit(chip, current_ua);
+		if (chip->data->is_smb5 || current_ua >= SDP_CURRENT_UA) {
+			smb_set_current_limit(chip,
+					      max_t(unsigned int, current_ua, SDP_CURRENT_UA));
 			power_supply_changed(chip->chg_psy);
 			return;
 		}
@@ -706,10 +738,10 @@ static void smb_status_change_work(struct work_struct *work)
 
 	switch (charger_type) {
 	case POWER_SUPPLY_USB_TYPE_CDP:
-		current_ua = chip->data->is_smb5 ? 3000000 : CDP_CURRENT_UA;
+		current_ua = chip->data->is_smb5 ? 4200000 : CDP_CURRENT_UA;
 		break;
 	case POWER_SUPPLY_USB_TYPE_DCP:
-		current_ua = chip->data->is_smb5 ? 3000000 : DCP_CURRENT_UA;
+		current_ua = chip->data->is_smb5 ? 4200000 : DCP_CURRENT_UA;
 		break;
 	case POWER_SUPPLY_USB_TYPE_SDP:
 	default:
@@ -724,14 +756,22 @@ static void smb_status_change_work(struct work_struct *work)
 static int smb_get_iio_chan(struct smb_chip *chip, struct iio_channel *chan,
 			     int *val)
 {
-	int rc;
+	int rc, usb_online = 0;
 	union power_supply_propval status;
 
-	rc = power_supply_get_property(chip->chg_psy, POWER_SUPPLY_PROP_STATUS,
-				       &status);
-	if (rc < 0 || status.intval != POWER_SUPPLY_STATUS_CHARGING) {
-		*val = 0;
-		return 0;
+	if (chip->data->is_smb5) {
+		rc = smb_get_prop_usb_online(chip, &usb_online);
+		if (rc < 0 || !usb_online) {
+			*val = 0;
+			return 0;
+		}
+	} else {
+		rc = power_supply_get_property(chip->chg_psy, POWER_SUPPLY_PROP_STATUS,
+					       &status);
+		if (rc < 0 || status.intval != POWER_SUPPLY_STATUS_CHARGING) {
+			*val = 0;
+			return 0;
+		}
 	}
 
 	if (IS_ERR(chan)) {
@@ -1039,18 +1079,28 @@ static const struct smb_init_register smb_init_seq[] = {
 };
 
 static const struct smb_init_register smb5_init_seq[] = {
+	{ .addr = SMB5_USBIN_CMD_IL,
+	  .mask = SMB5_USBIN_SUSPEND_BIT,
+	  .val = SMB5_USBIN_SUSPEND_BIT },
 	{ .addr = SMB5_USBIN_ADAPTER_ALLOW_CFG,
 	  .mask = SMB5_USBIN_ADAPTER_ALLOW_MASK,
-	  .val = SMB5_USBIN_ADAPTER_ALLOW_5V_TO_9V },
+	  .val = SMB5_USBIN_ADAPTER_ALLOW_5V_TO_12V },
 	{ .addr = AICL_RERUN_TIME_CFG, .mask = AICL_RERUN_TIME_MASK, .val = 0x3 },
 	{ .addr = OTG_CFG, .mask = OTG_EN_SRC_CFG_BIT, .val = 0 },
 	{ .addr = SMB5_CHARGE_RCHG_SOC_THRESHOLD_CFG, .mask = 0xff, .val = 98 },
+	{ .addr = SMB5_USBIN_AICL_OPTIONS_CFG,
+	  .mask = SMB5_USBIN_AICL_PERIODIC_RERUN_EN_BIT,
+	  .val = SMB5_USBIN_AICL_PERIODIC_RERUN_EN_BIT },
+	{ .addr = SMB5_USBIN_CMD_IL,
+	  .mask = SMB5_USBIN_SUSPEND_BIT,
+	  .val = 0 },
 	{ .addr = CHGR_CFG2,
 	  .mask = I_TERM_BIT | AUTO_RECHG_BIT | CHARGER_INHIBIT_BIT,
 	  .val = 0 },
 	{ .addr = USBIN_OPTIONS_1_CFG,
-	  .mask = HVDCP_AUTH_ALG_EN_CFG_BIT | SMB5_BC1P2_SRC_DETECT_BIT | HVDCP_EN_BIT,
-	  .val = HVDCP_AUTH_ALG_EN_CFG_BIT | SMB5_BC1P2_SRC_DETECT_BIT | HVDCP_EN_BIT },
+	  .mask = HVDCP_AUTH_ALG_EN_CFG_BIT | HVDCP_AUTONOMOUS_MODE_EN_CFG_BIT |
+		  SMB5_BC1P2_SRC_DETECT_BIT | HVDCP_EN_BIT,
+	  .val = SMB5_BC1P2_SRC_DETECT_BIT },
 	{ .addr = USBIN_ICL_OPTIONS,
 	  .mask = USB51_MODE_BIT | USBIN_MODE_CHG_BIT,
 	  .val = USBIN_MODE_CHG_BIT },
@@ -1099,7 +1149,7 @@ static int smb_init_hw(struct smb_chip *chip)
 
 	if (chip->data->is_smb5 && chip->no_batt_therm) {
 		rc = regmap_update_bits(chip->regmap, chip->base + JEITA_EN_CFG,
-					SMB5_JEITA_EN_BIT, 0);
+					SMB5_JEITA_EN_MASK, 0);
 		if (rc < 0)
 			return rc;
 	}
@@ -1163,6 +1213,47 @@ static ssize_t pogo_attached_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(pogo_attached);
 
+static void smb_pogo_set_boost_locked(struct smb_chip *chip, bool enable)
+{
+	if (chip->pogo_boost_supply) {
+		if (enable && !chip->pogo_boost_enabled) {
+			if (regulator_enable(chip->pogo_boost_supply) == 0)
+				chip->pogo_boost_enabled = true;
+		} else if (!enable && chip->pogo_boost_enabled) {
+			regulator_disable(chip->pogo_boost_supply);
+			chip->pogo_boost_enabled = false;
+		}
+	} else if (chip->pogo_boost_gpio) {
+		gpiod_set_value_cansleep(chip->pogo_boost_gpio, enable ? 1 : 0);
+	}
+}
+
+static void smb_pogo_cleanup_boost(void *data)
+{
+	struct smb_chip *chip = data;
+
+	mutex_lock(&chip->pogo_lock);
+	smb_pogo_set_boost_locked(chip, false);
+	mutex_unlock(&chip->pogo_lock);
+}
+
+static irqreturn_t smb_handle_pogo_det(int irq, void *data)
+{
+	struct smb_chip *chip = data;
+	bool pogo_on;
+
+	msleep(50);
+	mutex_lock(&chip->pogo_lock);
+	pogo_on = chip->pogo_det_gpio &&
+		  gpiod_get_value_cansleep(chip->pogo_det_gpio) > 0;
+	smb_pogo_set_boost_locked(chip, pogo_on);
+	if (chip->pogo_pwr_gpio)
+		gpiod_set_value_cansleep(chip->pogo_pwr_gpio, pogo_on ? 1 : 0);
+	mutex_unlock(&chip->pogo_lock);
+
+	return IRQ_HANDLED;
+}
+
 static ssize_t pogo_reset_store(struct device *dev,
 				struct device_attribute *attr,
 				const char *buf, size_t count)
@@ -1172,19 +1263,19 @@ static ssize_t pogo_reset_store(struct device *dev,
 	if (!chip || (!chip->pogo_pwr_gpio && !chip->pogo_en_gpio))
 		return -ENODEV;
 
+	mutex_lock(&chip->pogo_lock);
 	if (chip->pogo_en_gpio)
 		gpiod_set_value_cansleep(chip->pogo_en_gpio, 0);
-	if (chip->pogo_boost_gpio)
-		gpiod_set_value_cansleep(chip->pogo_boost_gpio, 0);
+	smb_pogo_set_boost_locked(chip, false);
 	if (chip->pogo_pwr_gpio)
 		gpiod_set_value_cansleep(chip->pogo_pwr_gpio, 0);
 	msleep(250);
 	if (chip->pogo_det_gpio && gpiod_get_value_cansleep(chip->pogo_det_gpio) > 0) {
-		if (chip->pogo_boost_gpio)
-			gpiod_set_value_cansleep(chip->pogo_boost_gpio, 1);
+		smb_pogo_set_boost_locked(chip, true);
 		if (chip->pogo_pwr_gpio)
 			gpiod_set_value_cansleep(chip->pogo_pwr_gpio, 1);
 	}
+	mutex_unlock(&chip->pogo_lock);
 	dev_info(dev, "Power-cycled Lenovo Pogo VBUS boost & keyboard MCU rails\n");
 	return count;
 }
@@ -1217,6 +1308,7 @@ static int smb_probe(struct platform_device *pdev)
 	if (!chip->data)
 		return -EINVAL;
 	platform_set_drvdata(pdev, chip);
+	mutex_init(&chip->pogo_lock);
 	chip->no_batt_therm = device_property_read_bool(chip->dev, "lenovo,no-batt-therm");
 	chip->pogo_det_gpio = devm_gpiod_get_optional(chip->dev, "pogo-det", GPIOD_IN);
 	if (IS_ERR(chip->pogo_det_gpio))
@@ -1233,9 +1325,41 @@ static int smb_probe(struct platform_device *pdev)
 		chip->pogo_en_gpio = devm_gpiod_get_optional(chip->dev, "pogo-en", GPIOD_OUT_LOW);
 		if (IS_ERR(chip->pogo_en_gpio))
 			return dev_err_probe(chip->dev, PTR_ERR(chip->pogo_en_gpio), "Couldn't get pogo-en GPIO\n");
-		chip->pogo_boost_gpio = devm_gpiod_get_optional(chip->dev, "pogo-boost", pwr_flag);
-		if (IS_ERR(chip->pogo_boost_gpio))
-			return dev_err_probe(chip->dev, PTR_ERR(chip->pogo_boost_gpio), "Couldn't get pogo-boost GPIO\n");
+		chip->pogo_boost_supply = devm_regulator_get_optional(chip->dev, "pogo-boost");
+		if (IS_ERR(chip->pogo_boost_supply)) {
+			if (PTR_ERR(chip->pogo_boost_supply) == -ENODEV)
+				chip->pogo_boost_supply = NULL;
+			else
+				return dev_err_probe(chip->dev, PTR_ERR(chip->pogo_boost_supply),
+						     "Couldn't get pogo-boost supply\n");
+		}
+		if (!chip->pogo_boost_supply) {
+			chip->pogo_boost_gpio = devm_gpiod_get_optional(chip->dev, "pogo-boost", pwr_flag);
+			if (IS_ERR(chip->pogo_boost_gpio))
+				return dev_err_probe(chip->dev, PTR_ERR(chip->pogo_boost_gpio),
+						     "Couldn't get pogo-boost GPIO\n");
+		} else {
+			rc = devm_add_action_or_reset(chip->dev, smb_pogo_cleanup_boost, chip);
+			if (rc)
+				return rc;
+			mutex_lock(&chip->pogo_lock);
+			smb_pogo_set_boost_locked(chip, pogo_on);
+			mutex_unlock(&chip->pogo_lock);
+		}
+		if (chip->pogo_det_gpio) {
+			int pogo_irq = gpiod_to_irq(chip->pogo_det_gpio);
+
+			if (pogo_irq > 0) {
+				rc = devm_request_threaded_irq(chip->dev, pogo_irq, NULL,
+							       smb_handle_pogo_det,
+							       IRQF_TRIGGER_RISING |
+							       IRQF_TRIGGER_FALLING |
+							       IRQF_ONESHOT,
+							       "pogo-det", chip);
+				if (rc < 0)
+					dev_warn(chip->dev, "Couldn't request pogo-det irq: %d\n", rc);
+			}
+		}
 	}
 
 	chip->regmap = dev_get_regmap(pdev->dev.parent, NULL);
