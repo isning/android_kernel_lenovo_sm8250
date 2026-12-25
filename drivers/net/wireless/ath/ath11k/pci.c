@@ -610,19 +610,19 @@ static void ath11k_pci_aspm_disable(struct ath11k_pci *ab_pci)
 {
 	struct ath11k_base *ab = ab_pci->ab;
 
-	pcie_capability_read_word(ab_pci->pdev, PCI_EXP_LNKCTL,
-				  &ab_pci->link_ctl);
+	if (!test_and_set_bit(ATH11K_PCI_ASPM_RESTORE, &ab_pci->flags)) {
+		pcie_capability_read_word(ab_pci->pdev, PCI_EXP_LNKCTL,
+					  &ab_pci->link_ctl);
 
-	ath11k_dbg(ab, ATH11K_DBG_PCI, "link_ctl 0x%04x L0s %d L1 %d\n",
-		   ab_pci->link_ctl,
-		   u16_get_bits(ab_pci->link_ctl, PCI_EXP_LNKCTL_ASPM_L0S),
-		   u16_get_bits(ab_pci->link_ctl, PCI_EXP_LNKCTL_ASPM_L1));
+		ath11k_dbg(ab, ATH11K_DBG_PCI, "link_ctl 0x%04x L0s %d L1 %d\n",
+			   ab_pci->link_ctl,
+			   u16_get_bits(ab_pci->link_ctl, PCI_EXP_LNKCTL_ASPM_L0S),
+			   u16_get_bits(ab_pci->link_ctl, PCI_EXP_LNKCTL_ASPM_L1));
+	}
 
 	/* disable L0s and L1 */
 	pcie_capability_clear_word(ab_pci->pdev, PCI_EXP_LNKCTL,
 				   PCI_EXP_LNKCTL_ASPMC);
-
-	set_bit(ATH11K_PCI_ASPM_RESTORE, &ab_pci->flags);
 }
 
 static void ath11k_pci_aspm_restore(struct ath11k_pci *ab_pci)
@@ -822,12 +822,13 @@ static int ath11k_pci_power_up(struct ath11k_base *ab)
 
 	ab_pci->register_window = 0;
 	clear_bit(ATH11K_FLAG_DEVICE_INIT_DONE, &ab->dev_flags);
-	ath11k_pci_sw_reset(ab_pci->ab, true);
 
-	/* Disable ASPM during firmware download due to problems switching
-	 * to AMSS state.
+	/* Disable ASPM during reset and firmware download due to problems
+	 * with global reset link drops and switching to AMSS state.
 	 */
 	ath11k_pci_aspm_disable(ab_pci);
+
+	ath11k_pci_sw_reset(ab_pci->ab, true);
 
 	ath11k_pci_msi_enable(ab_pci);
 
@@ -847,8 +848,8 @@ static void ath11k_pci_power_down(struct ath11k_base *ab, bool is_suspend)
 {
 	struct ath11k_pci *ab_pci = ath11k_pci_priv(ab);
 
-	/* restore aspm in case firmware bootup fails */
-	ath11k_pci_aspm_restore(ab_pci);
+	/* Keep ASPM disabled across MHI stop and global reset to avoid link drops */
+	ath11k_pci_aspm_disable(ab_pci);
 
 	ath11k_pci_force_wake(ab_pci->ab);
 
@@ -857,6 +858,9 @@ static void ath11k_pci_power_down(struct ath11k_base *ab, bool is_suspend)
 	ath11k_mhi_stop(ab_pci, is_suspend);
 	clear_bit(ATH11K_FLAG_DEVICE_INIT_DONE, &ab->dev_flags);
 	ath11k_pci_sw_reset(ab_pci->ab, false);
+
+	/* Restore saved ASPM (L1/L1ss) state once reset completes */
+	ath11k_pci_aspm_restore(ab_pci);
 }
 
 static int ath11k_pci_hif_suspend(struct ath11k_base *ab)
@@ -1008,6 +1012,8 @@ static int ath11k_pci_probe(struct pci_dev *pdev,
 		switch (soc_hw_version_major) {
 		case 2:
 			ab->hw_rev = ATH11K_HW_QCA6390_HW20;
+			/* Disable unstable ASPM L0s while preserving L1/L1ss power saving */
+			pci_disable_link_state(pdev, PCIE_LINK_STATE_L0S);
 			break;
 		default:
 			dev_err(&pdev->dev, "Unsupported QCA6390 SOC hardware version: %d %d\n",

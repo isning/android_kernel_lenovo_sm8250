@@ -334,8 +334,20 @@ int ath11k_wmi_cmd_send(struct ath11k_pdev_wmi *wmi, struct sk_buff *skb,
 			}), WMI_SEND_TIMEOUT_HZ);
 	}
 
-	if (ret == -EAGAIN)
+	if (ret == -EAGAIN) {
+		u64 range_start = jiffies_64 - msecs_to_jiffies(10000);
+
 		ath11k_warn(wmi_ab->ab, "wmi command %d timeout\n", cmd_id);
+
+		if (ab->last_frame_tx_error_jiffies &&
+		    time_in_range64(ab->last_frame_tx_error_jiffies,
+				    range_start, jiffies_64) &&
+		    !test_bit(ATH11K_FLAG_RECOVERY, &ab->dev_flags) &&
+		    queue_work(ab->workqueue_aux, &ab->reset_work)) {
+			ab->last_frame_tx_error_jiffies = 0;
+			ath11k_err(ab, "Firmware lockup detected. Resetting.\n");
+		}
+	}
 
 	if (ret == -ENOBUFS)
 		ath11k_warn(wmi_ab->ab, "ce desc not available for wmi command %d\n",
