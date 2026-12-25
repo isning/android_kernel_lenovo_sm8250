@@ -52,7 +52,7 @@ static void rm69380_reset(struct rm69380_panel *ctx)
 	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
 	usleep_range(10000, 11000);
 	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
-	msleep(30);
+	msleep(50);
 }
 
 /*
@@ -198,9 +198,16 @@ static int rm69380_prepare(struct drm_panel *panel)
 		return ret;
 	}
 
-	rm69380_reset(ctx);
-
-	ret = rm69380_on(ctx);
+	for (int attempt = 0; attempt < 3; attempt++) {
+		rm69380_reset(ctx);
+		ret = rm69380_on(ctx);
+		if (ret == 0)
+			break;
+		dev_warn(&ctx->dsi[0]->dev,
+			 "panel init attempt %d failed (%d), retrying\n",
+			 attempt + 1, ret);
+		msleep(20);
+	}
 	if (ret < 0) {
 		gpiod_set_value_cansleep(ctx->reset_gpio, 1);
 		regulator_bulk_disable(ARRAY_SIZE(ctx->supplies), ctx->supplies);

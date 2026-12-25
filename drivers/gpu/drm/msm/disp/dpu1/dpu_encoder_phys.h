@@ -202,7 +202,8 @@ struct dpu_encoder_phys {
 
 static inline int dpu_encoder_phys_inc_pending(struct dpu_encoder_phys *phys)
 {
-	atomic_inc_return(&phys->pending_ctlstart_cnt);
+	if (phys->split_role != ENC_ROLE_SLAVE)
+		atomic_inc_return(&phys->pending_ctlstart_cnt);
 	return atomic_inc_return(&phys->pending_kickoff_cnt);
 }
 

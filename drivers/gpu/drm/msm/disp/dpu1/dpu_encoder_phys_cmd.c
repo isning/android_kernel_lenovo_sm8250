@@ -478,6 +478,7 @@ static void dpu_encoder_phys_cmd_enable(struct dpu_encoder_phys *phys_enc)
 		return;
 	}
 
+	atomic_set(&phys_enc->pending_ctlstart_cnt, 0);
 	dpu_encoder_phys_cmd_enable_helper(phys_enc);
 	phys_enc->enable_state = DPU_ENC_ENABLED;
 }
@@ -569,6 +570,8 @@ static void dpu_encoder_phys_cmd_disable(struct dpu_encoder_phys *phys_enc)
 		ctl->ops.update_pending_flush_intf(ctl, phys_enc->hw_intf->idx);
 	}
 
+	atomic_set(&phys_enc->pending_ctlstart_cnt, 0);
+	atomic_set(&phys_enc->pending_kickoff_cnt, 0);
 	phys_enc->enable_state = DPU_ENC_DISABLED;
 }
 
@@ -593,8 +596,9 @@ static void dpu_encoder_phys_cmd_prepare_for_kickoff(
 	 */
 	ret = _dpu_encoder_phys_cmd_wait_for_idle(phys_enc);
 	if (ret) {
-		/* force pending_kickoff_cnt 0 to discard failed kickoff */
+		/* force pending_kickoff_cnt and pending_ctlstart_cnt 0 to discard failed kickoff */
 		atomic_set(&phys_enc->pending_kickoff_cnt, 0);
+		atomic_set(&phys_enc->pending_ctlstart_cnt, 0);
 		DRM_ERROR("failed wait_for_idle: id:%u ret:%d pp:%d\n",
 			  DRMID(phys_enc->parent), ret,
 			  phys_enc->hw_pp->idx - PINGPONG_0);
@@ -610,8 +614,6 @@ static void dpu_encoder_phys_cmd_prepare_for_kickoff(
 static void dpu_encoder_phys_cmd_enable_te(struct dpu_encoder_phys *phys_enc)
 {
 	if (!phys_enc)
-		return;
-	if (!dpu_encoder_phys_cmd_is_master(phys_enc))
 		return;
 
 	if (phys_enc->has_intf_te) {
@@ -651,6 +653,7 @@ static int _dpu_encoder_phys_cmd_wait_for_ctl_start(
 			dpu_encoder_phys_cmd_ctl_start_irq,
 			&wait_info);
 	if (ret == -ETIMEDOUT) {
+		atomic_set(&phys_enc->pending_ctlstart_cnt, 0);
 		DPU_ERROR_CMDENC(cmd_enc, "ctl start interrupt wait failed\n");
 		ret = -EINVAL;
 	} else if (!ret)
