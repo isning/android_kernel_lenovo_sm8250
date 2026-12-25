@@ -580,10 +580,20 @@ vdec_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_cmd *cmd)
 		 * avoids misapplying this quirk and breaking VP9 decode on SC7280.
 		 */
 
-		if (IS_IRIS2(inst->core) && is_fw_rev_or_older(inst->core, 1, 0, 93))
+		if (inst->fmt_out &&
+		    (inst->fmt_out->pixfmt == V4L2_PIX_FMT_VP8 ||
+		     inst->fmt_out->pixfmt == V4L2_PIX_FMT_VP9)) {
+			struct vb2_queue *src_vq = v4l2_m2m_get_vq(inst->m2m_ctx,
+					V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+			struct vb2_buffer *vb = src_vq ? vb2_get_buffer(src_vq, 0) : NULL;
+
+			fdata.device_addr = (vb && vb->state != VB2_BUF_STATE_DEQUEUED) ?
+				vb2_dma_contig_plane_dma_addr(vb, 0) : 0xdeadb000;
+		} else if (IS_IRIS2(inst->core) && is_fw_rev_or_older(inst->core, 1, 0, 93)) {
 			fdata.device_addr = 0;
-		else
+		} else {
 			fdata.device_addr = 0xdeadb000;
+		}
 
 		ret = hfi_session_process_buf(inst, &fdata);
 

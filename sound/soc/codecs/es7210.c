@@ -175,24 +175,22 @@ static int es7210_mic_select(struct es7210_priv *es7210, unsigned int mic)
 static int es7210_mute(struct snd_soc_dai *dai, int mute, int direction)
 {
 	struct es7210_priv *es7210 = snd_soc_component_get_drvdata(dai->component);
-	unsigned int val = mute ? 0x03 : 0x00;
 
-	/*
-	 * Only the two MUTERANGE registers implement the requested mute.
-	 *
-	 * 0x13 is ADC_AUTOMUTE, not a mute control: writing 0xff there turns
-	 * the automatic mute on, and automute then zeroes the digital output
-	 * whenever the input sits below its threshold - which is all the
-	 * time for a quiet room. The old code wrote 0xff to both registers
-	 * on every stop, so the very next capture started with automute
-	 * enabled and delivered nothing but zeros, even though the chip was
-	 * clocked, powered and configured exactly as the vendor data says.
-	 *
-	 * The reference driver leaves 0x13 at 0x00 and uses 0x03 in the
-	 * MUTERANGE registers to mute.
-	 */
-	regmap_write(es7210->regmap, ES7210_ADC34_MUTERANGE_REG14, val);
-	regmap_write(es7210->regmap, ES7210_ADC12_MUTERANGE_REG15, val);
+	if (!mute) {
+		regmap_write(es7210->regmap, ES7210_MIC12_POWER_REG4B, 0x0f);
+		regmap_write(es7210->regmap, ES7210_MIC34_POWER_REG4C, 0x0f);
+		regmap_write(es7210->regmap, ES7210_CLOCK_OFF_REG01, 0x20);
+		regmap_write(es7210->regmap, ES7210_POWER_DOWN_REG06, 0x00);
+		regmap_write(es7210->regmap, ES7210_ADC34_MUTERANGE_REG14, 0x00);
+		regmap_write(es7210->regmap, ES7210_ADC12_MUTERANGE_REG15, 0x00);
+	} else {
+		regmap_write(es7210->regmap, ES7210_ADC34_MUTERANGE_REG14, 0x03);
+		regmap_write(es7210->regmap, ES7210_ADC12_MUTERANGE_REG15, 0x03);
+		regmap_write(es7210->regmap, ES7210_CLOCK_OFF_REG01, 0x3f);
+		regmap_write(es7210->regmap, ES7210_POWER_DOWN_REG06, 0x3f);
+		regmap_write(es7210->regmap, ES7210_MIC12_POWER_REG4B, 0x00);
+		regmap_write(es7210->regmap, ES7210_MIC34_POWER_REG4C, 0x00);
+	}
 
 	return 0;
 }
@@ -292,50 +290,11 @@ static int es7210_set_sysclk(struct snd_soc_dai *dai, int clk_id,
 	return 0;
 }
 
-/*
- * Reg 0x01 gates the ADC clocks and reg 0x06 holds the ADCs in power-down.
- * Both must be released when a capture stream starts, otherwise the ADC
- * produces silence while the I2S bus still clocks out zeros.
- */
-static int es7210_trigger(struct snd_pcm_substream *substream, int cmd,
-			  struct snd_soc_dai *dai)
-{
-	struct es7210_priv *es7210 = snd_soc_component_get_drvdata(dai->component);
-
-	/*
-	 * Values captured from the vendor driver while it was enabled:
-	 * 0x01 = 0x20 and 0x06 = 0x00. The disabled state is 0x3f on both.
-	 */
-	switch (cmd) {
-	case SNDRV_PCM_TRIGGER_START:
-	case SNDRV_PCM_TRIGGER_RESUME:
-	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE: {
-		int r1, r2, v1 = -1;
-
-		r1 = regmap_write(es7210->regmap, ES7210_CLOCK_OFF_REG01, 0x20);
-		r2 = regmap_write(es7210->regmap, ES7210_POWER_DOWN_REG06, 0x00);
-		regmap_read(es7210->regmap, ES7210_CLOCK_OFF_REG01, &v1);
-		break;
-	}
-	case SNDRV_PCM_TRIGGER_STOP:
-	case SNDRV_PCM_TRIGGER_SUSPEND:
-	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
-		regmap_write(es7210->regmap, ES7210_CLOCK_OFF_REG01, 0x3f);
-		regmap_write(es7210->regmap, ES7210_POWER_DOWN_REG06, 0x3f);
-		break;
-	default:
-		return 0;
-	}
-
-	return 0;
-}
-
 static const struct snd_soc_dai_ops es7210_dai_ops = {
 	.hw_params	= es7210_hw_params,
 	.set_fmt	= es7210_set_dai_fmt,
 	.set_sysclk	= es7210_set_sysclk,
 	.mute_stream	= es7210_mute,
-	.trigger	= es7210_trigger,
 };
 
 static struct snd_soc_dai_driver es7210_dai = {
@@ -569,26 +528,13 @@ static int es7210_component_probe(struct snd_soc_component *component)
 	if (ret)
 		return ret;
 
-	/*
-	 * DIAGNOSTIC (2026-10-19): force the codec out of BIAS_OFF.
-	 *
-	 * DAPM never powers this chain up on its own: the "Capture" AIF_OUT
-	 * widget fails dapm_generic_check_power() because
-	 * is_connected_output_ep() returns 0 (it walks edges[OUT] looking for
-	 * an endpoint, while Capture's paths live in edges[IN] as
-	 * ADCx -> Capture). With bias_level stuck at Off the ADCs never run
-	 * and every captured sample is zero, even though the register file
-	 * below is written correctly.
-	 *
-	 * Setting BIAS_ON here bypasses that check so we can find out whether
-	 * the codec actually produces data once powered. If it does, the real
-	 * fix is to repair the DAPM power check; this is only a probe.
-	 */
-	ret = snd_soc_component_force_bias_level(component, SND_SOC_BIAS_ON);
-	if (ret)
-		dev_warn(component->dev, "force bias ON failed: %d\n", ret);
-	else
-		dev_info(component->dev, "forced BIAS_ON for mic bring-up test\n");
+	/* Park ADC clocks and analogue blocks in standby until capture unmutes. */
+	regmap_write(es7210->regmap, ES7210_ADC34_MUTERANGE_REG14, 0x03);
+	regmap_write(es7210->regmap, ES7210_ADC12_MUTERANGE_REG15, 0x03);
+	regmap_write(es7210->regmap, ES7210_CLOCK_OFF_REG01, 0x3f);
+	regmap_write(es7210->regmap, ES7210_POWER_DOWN_REG06, 0x3f);
+	regmap_write(es7210->regmap, ES7210_MIC12_POWER_REG4B, 0x00);
+	regmap_write(es7210->regmap, ES7210_MIC34_POWER_REG4C, 0x00);
 
 	return 0;
 }

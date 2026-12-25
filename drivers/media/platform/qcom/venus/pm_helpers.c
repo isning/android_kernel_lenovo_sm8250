@@ -990,7 +990,8 @@ static int core_get_v4(struct venus_core *core)
 	if (legacy_binding)
 		return 0;
 
-	ret = devm_pm_opp_set_clkname(dev, "core");
+	ret = devm_pm_opp_set_clkname(dev, (IS_V6(core) && res->vcodec_clks_num) ?
+				      res->vcodec0_clks[0] : "core");
 	if (ret)
 		return ret;
 

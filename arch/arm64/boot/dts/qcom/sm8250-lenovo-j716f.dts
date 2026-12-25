@@ -61,6 +61,22 @@
 		regulator-boot-on;
 	};
 
+	vdd_sdc2: regulator-vdd-sdc2 {
+		compatible = "regulator-fixed";
+		regulator-name = "vdd_sdc2";
+		regulator-min-microvolt = <2950000>;
+		regulator-max-microvolt = <2950000>;
+		vin-supply = <&vreg_l9c_2p9>;
+
+		gpio = <&tlmm 116 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <2000>;
+		off-on-delay-us = <50000>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&sdc2_gate>;
+	};
+
 	hall_sensor: hall-sensor {
 		/* Verified from live TB-J716F /vendor/etc/sensors/config/kona_bu52053nvx_0.json: ROHM BU52053NVX on TLMM GPIO 121 */
 		compatible = "lenovo,hall-switch";
@@ -498,12 +514,13 @@
 
 		vreg_l9c_2p9: ldo9 {
 			regulator-name = "vreg_l9c_2p9";
-			regulator-min-microvolt = <2704000>;
+			regulator-min-microvolt = <2952000>;
 			regulator-max-microvolt = <2960000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 			regulator-allow-set-load;
 			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
 						   RPMH_REGULATOR_MODE_HPM>;
+			regulator-always-on;
 		};
 
 		vreg_l10c_3p3: ldo10 {
@@ -2117,7 +2134,7 @@
 		pins = "gpio77"; function = "gpio"; drive-strength = <2>; bias-pull-up;
 	};
 	sdc2_gate: sdc2-gate-state {
-		pins = "gpio116"; function = "gpio"; drive-strength = <2>; bias-pull-up; output-high;
+		pins = "gpio116"; function = "gpio"; drive-strength = <2>; bias-disable;
 	};
 
 	sde_te_active_sleep: sde-te-active-sleep-state {
@@ -2528,12 +2545,35 @@
 	status = "okay";
 };
 
+&sdc2_sleep_state {
+	clk-pins {
+		pins = "sdc2_clk";
+		drive-strength = <2>;
+		/delete-property/ bias-disable;
+		bias-pull-down;
+	};
+
+	cmd-pins {
+		pins = "sdc2_cmd";
+		drive-strength = <2>;
+		/delete-property/ bias-pull-up;
+		bias-pull-down;
+	};
+
+	data-pins {
+		pins = "sdc2_data";
+		drive-strength = <2>;
+		/delete-property/ bias-pull-up;
+		bias-pull-down;
+	};
+};
+
 &sdhc_2 {
 	cd-gpios = <&tlmm 77 GPIO_ACTIVE_HIGH>;
 	pinctrl-names = "default", "sleep";
-	pinctrl-0 = <&sdc2_default_state &sdc2_cd_default &sdc2_gate>;
-	pinctrl-1 = <&sdc2_sleep_state &sdc2_cd_default &sdc2_gate>;
-	vmmc-supply = <&vreg_l9c_2p9>;
+	pinctrl-0 = <&sdc2_default_state &sdc2_cd_default>;
+	pinctrl-1 = <&sdc2_sleep_state &sdc2_cd_default>;
+	vmmc-supply = <&vdd_sdc2>;
 	vqmmc-supply = <&vreg_l6c_2p9>;
 	no-sdio;
 	no-mmc;

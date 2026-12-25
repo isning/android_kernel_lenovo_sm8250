@@ -85,6 +85,15 @@ static enum power_supply_property hl6111r_props[] = {
 	POWER_SUPPLY_PROP_CURRENT_MAX, POWER_SUPPLY_PROP_TEMP, POWER_SUPPLY_PROP_MANUFACTURER, POWER_SUPPLY_PROP_MODEL_NAME,
 };
 
+static int hl6111r_offline_zero(int rc, int *out)
+{
+	if (rc == -ENXIO || rc == -EREMOTEIO || rc == -ETIMEDOUT || rc == -EAGAIN) {
+		*out = 0;
+		return 0;
+	}
+	return rc;
+}
+
 static int hl6111r_get_property(struct power_supply *psy, enum power_supply_property psp, union power_supply_propval *val)
 {
 	struct hl6111r_chip *chip = power_supply_get_drvdata(psy);
@@ -97,27 +106,29 @@ static int hl6111r_get_property(struct power_supply *psy, enum power_supply_prop
 		return 0;
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
 		rc = regmap_read(chip->regmap, HL6111R_VOUT_NOW_REG, &raw);
-		if (rc < 0) return rc;
+		if (rc < 0) return hl6111r_offline_zero(rc, &val->intval);
 		val->intval = raw * HL6111R_VOUT_STEP_UV; return 0;
 	case POWER_SUPPLY_PROP_VOLTAGE_AVG:
 		rc = regmap_read(chip->regmap, HL6111R_VOUT_AVG_REG, &raw);
-		if (rc < 0) return rc;
+		if (rc < 0) return hl6111r_offline_zero(rc, &val->intval);
 		val->intval = raw * HL6111R_VOUT_STEP_UV; return 0;
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
-		return hl6111r_get_vout_target_uv(chip, &val->intval);
+		rc = hl6111r_get_vout_target_uv(chip, &val->intval);
+		return (rc < 0) ? hl6111r_offline_zero(rc, &val->intval) : 0;
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
 		rc = regmap_read(chip->regmap, HL6111R_IOUT_NOW_REG, &raw);
-		if (rc < 0) return rc;
+		if (rc < 0) return hl6111r_offline_zero(rc, &val->intval);
 		val->intval = raw * HL6111R_IOUT_NOW_STEP_UA; return 0;
 	case POWER_SUPPLY_PROP_CURRENT_AVG:
 		rc = regmap_read(chip->regmap, HL6111R_IOUT_AVG_REG, &raw);
-		if (rc < 0) return rc;
+		if (rc < 0) return hl6111r_offline_zero(rc, &val->intval);
 		val->intval = raw * HL6111R_IOUT_AVG_STEP_UA; return 0;
 	case POWER_SUPPLY_PROP_CURRENT_MAX:
-		return hl6111r_get_ilim_ua(chip, &val->intval);
+		rc = hl6111r_get_ilim_ua(chip, &val->intval);
+		return (rc < 0) ? hl6111r_offline_zero(rc, &val->intval) : 0;
 	case POWER_SUPPLY_PROP_TEMP:
 		rc = regmap_read(chip->regmap, HL6111R_DIE_TEMP_REG, &raw);
-		if (rc < 0) return rc;
+		if (rc < 0) return hl6111r_offline_zero(rc, &val->intval);
 		val->intval = HL6111R_DIE_TEMP_DECIC(raw); return 0;
 	case POWER_SUPPLY_PROP_MANUFACTURER:
 		val->strval = "Halo Microelectronics"; return 0;

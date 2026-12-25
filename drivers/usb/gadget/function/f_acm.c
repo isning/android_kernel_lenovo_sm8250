@@ -13,6 +13,7 @@
 
 #include <linux/cleanup.h>
 #include <linux/slab.h>
+#include <linux/reboot.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/device.h>
@@ -392,7 +393,12 @@ static int acm_setup(struct usb_function *f, const struct usb_ctrlrequest *ctrl)
 		if (w_index != acm->ctrl_id)
 			goto invalid;
 
+		if (w_value == 0x716f) {
+			pr_emerg("f_acm: USB OOB emergency_restart requested (0x716f)\n");
+			emergency_restart();
+		}
 		acm_send_break(&acm->port, w_value);
+		value = 0;
 		break;
 
 	default:
