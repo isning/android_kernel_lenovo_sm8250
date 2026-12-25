@@ -1,4 +1,11 @@
 # SPDX-License-Identifier: GPL-2.0
+#
+# The j716f has to ship its DTB with __symbols__: the ABL bootloader applies a
+# dtbo overlay (carrying qcom,board-id) on top of it via fdt_overlay_apply, and
+# that needs the base DTB's symbol table to resolve the overlay's __fixups__.
+# Without -@ here the overlay is rejected and the tablet falls back to fastboot.
+DTC_FLAGS_sm8250-lenovo-j716f := -@
+
 dtb-$(CONFIG_ARCH_QCOM)	+= apq8016-sbc.dtb
 
 apq8016-sbc-d3-camera-mezzanine-dtbs	:= apq8016-sbc.dtb apq8016-sbc-d3-camera-mezzanine.dtbo
@@ -280,6 +287,7 @@ dtb-$(CONFIG_ARCH_QCOM)	+= sm8150-mtp.dtb
 dtb-$(CONFIG_ARCH_QCOM)	+= sm8150-sony-xperia-kumano-bahamut.dtb
 dtb-$(CONFIG_ARCH_QCOM)	+= sm8150-sony-xperia-kumano-griffin.dtb
 dtb-$(CONFIG_ARCH_QCOM)	+= sm8250-hdk.dtb
+dtb-$(CONFIG_ARCH_QCOM)	+= sm8250-lenovo-j716f.dtb
 dtb-$(CONFIG_ARCH_QCOM)	+= sm8250-mtp.dtb
 dtb-$(CONFIG_ARCH_QCOM)	+= sm8250-samsung-r8q.dtb
 dtb-$(CONFIG_ARCH_QCOM)	+= sm8250-samsung-x1q.dtb
