@@ -1042,7 +1042,7 @@ static const struct smb_init_register smb5_init_seq[] = {
 	{ .addr = SMB5_USBIN_ADAPTER_ALLOW_CFG,
 	  .mask = SMB5_USBIN_ADAPTER_ALLOW_MASK,
 	  .val = SMB5_USBIN_ADAPTER_ALLOW_5V_TO_9V },
-	{ .addr = AICL_RERUN_TIME_CFG, .mask = AICL_RERUN_TIME_MASK, .val = 0 },
+	{ .addr = AICL_RERUN_TIME_CFG, .mask = AICL_RERUN_TIME_MASK, .val = 0x3 },
 	{ .addr = OTG_CFG, .mask = OTG_EN_SRC_CFG_BIT, .val = 0 },
 	{ .addr = SMB5_CHARGE_RCHG_SOC_THRESHOLD_CFG, .mask = 0xff, .val = 98 },
 	{ .addr = CHGR_CFG2,
@@ -1068,7 +1068,7 @@ static const struct smb_init_register smb5_init_seq[] = {
 	{ .addr = USBIN_AICL_OPTIONS_CFG,
 	  .mask = SUSPEND_ON_COLLAPSE_USBIN_BIT | USBIN_AICL_RERUN_EN_BIT |
 		  USBIN_AICL_ADC_EN_BIT | USBIN_AICL_EN_BIT,
-	  .val = SUSPEND_ON_COLLAPSE_USBIN_BIT | USBIN_AICL_RERUN_EN_BIT |
+	  .val = SUSPEND_ON_COLLAPSE_USBIN_BIT |
 		 USBIN_AICL_ADC_EN_BIT | USBIN_AICL_EN_BIT },
 	{ .addr = SMB5_USBIN_CMD_IL, .mask = SMB5_USBIN_SUSPEND_BIT, .val = 0 },
 	{ .addr = CHARGING_ENABLE_CMD,

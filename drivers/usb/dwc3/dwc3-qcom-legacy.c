@@ -18,6 +18,8 @@
 #include <linux/platform_device.h>
 #include <linux/phy/phy.h>
 #include <linux/usb/of.h>
+#include <linux/usb/role.h>
+#include "core.h"
 #include <linux/reset.h>
 #include <linux/iopoll.h>
 #include <linux/usb/hcd.h>
@@ -912,6 +914,31 @@ static const struct dev_pm_ops dwc3_qcom_dev_pm_ops = {
 	SET_RUNTIME_PM_OPS(dwc3_qcom_runtime_suspend, dwc3_qcom_runtime_resume,
 			   NULL)
 };
+
+
+static void dwc3_qcom_legacy_pre_set_role(struct dwc3 *dwc, enum usb_role role)
+{
+	struct dwc3_qcom *qcom = dwc->dev->parent ? dev_get_drvdata(dwc->dev->parent) : NULL;
+
+	if (!qcom || !qcom->qscratch_base || qcom->is_suspended)
+		return;
+	dwc3_qcom_vbus_override_enable(qcom, role != USB_ROLE_HOST);
+}
+
+static void dwc3_qcom_legacy_pre_run_stop(struct dwc3 *dwc, bool is_on)
+{
+	struct dwc3_qcom *qcom = dwc->dev->parent ? dev_get_drvdata(dwc->dev->parent) : NULL;
+
+	if (!is_on || !qcom || !qcom->qscratch_base || qcom->is_suspended)
+		return;
+	dwc3_qcom_vbus_override_enable(qcom, true);
+}
+
+const struct dwc3_glue_ops dwc3_qcom_legacy_glue_ops = {
+	.pre_set_role = dwc3_qcom_legacy_pre_set_role,
+	.pre_run_stop = dwc3_qcom_legacy_pre_run_stop,
+};
+EXPORT_SYMBOL_GPL(dwc3_qcom_legacy_glue_ops);
 
 static const struct of_device_id dwc3_qcom_of_match[] = {
 	{ .compatible = "qcom,dwc3" },

@@ -1125,14 +1125,11 @@
 		reg = <0x25>;
 	};
 
+	/* 0x64 is unpopulated nq@64 NFC placeholder in stock TB-J716F DT (NACKs on i2c15). */
 	rtc6226: fm-radio@64 {
 		compatible = "richwave,rtc6226";
 		reg = <0x64>;
-		interrupts-extended = <&tlmm 51 IRQ_TYPE_EDGE_FALLING>;
-		pinctrl-names = "default";
-		pinctrl-0 = <&fm_int_default>;
-		vdd-supply = <&vreg_bob>;
-		vio-supply = <&vreg_s4a_1p8>;
+		status = "disabled";
 	};
 
 	/* Four-microphone ADC. Vendor node (base DTB, i2c@884000) uses
@@ -2078,6 +2075,11 @@
 	};
 };
 
+&pon {
+	mode-bootloader = <0x2>;
+	mode-recovery = <0x1>;
+};
+
 &pon_pwrkey {
 	status = "okay";
 };
@@ -2394,7 +2396,13 @@
 };
 
 &usb_1_dwc3 {
-	dr_mode = "peripheral";
+	dr_mode = "otg";
+	usb-role-switch;
+	role-switch-default-mode = "peripheral";
+};
+
+&usb_1_dwc3_hs_out {
+	remote-endpoint = <&pm8150b_hs_in>;
 };
 
 &usb_1_hsphy {
@@ -2615,8 +2623,16 @@
 		ports {
 			#address-cells = <1>;
 			#size-cells = <0>;
+			port@0 { reg = <0>; pm8150b_hs_in: endpoint { remote-endpoint = <&usb_1_dwc3_hs_out>; }; };
 			port@1 { reg = <1>; typec_con_ss: endpoint { remote-endpoint = <&redriver_usb_con_ss>; }; };
 			port@2 { reg = <2>; typec_con_sbu: endpoint { remote-endpoint = <&redriver_usb_con_sbu>; }; };
 		};
+	};
+};
+
+&cpu7_opp_table {
+	cpu7_opp22: opp-3187200000 {
+		opp-hz = /bits/ 64 <3187200000>;
+		opp-peak-kBps = <8368000 51609600>;
 	};
 };
