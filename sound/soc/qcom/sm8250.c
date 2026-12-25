@@ -21,6 +21,7 @@
 #include "sdw.h"
 
 #define MI2S_BCLK_RATE		1536000
+#define MI2S_BCLK_RATE_24BIT	3072000
 
 struct sm8250_snd_data {
 	bool stream_prepared[AFE_PORT_MAX];
@@ -112,7 +113,10 @@ static int sm8250_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 
 	rate->min = rate->max = 48000;
 	channels->min = channels->max = 2;
-	snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S16_LE);
+	if (cpu_dai->id == PRIMARY_MI2S_RX && of_machine_is_compatible("lenovo,j716f"))
+		snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S24_LE);
+	else
+		snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S16_LE);
 
 	if (cpu_dai->driver->ops && cpu_dai->driver->ops->set_channel_map &&
 	    ((cpu_dai->id >= VA_CODEC_DMA_TX_0 && cpu_dai->id <= VA_CODEC_DMA_TX_2) ||
@@ -140,21 +144,24 @@ static int sm8250_snd_startup(struct snd_pcm_substream *substream)
 	}
 
 	switch (cpu_dai->id) {
-	case PRIMARY_MI2S_RX:
+	case PRIMARY_MI2S_RX: {
+		unsigned int bclk = of_machine_is_compatible("lenovo,j716f") ?
+				    MI2S_BCLK_RATE_24BIT : MI2S_BCLK_RATE;
 		codec_dai_fmt |= SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_I2S;
-		ret = snd_soc_dai_set_sysclk(cpu_dai, Q6AFE_LPASS_CLK_ID_PRI_MI2S_IBIT, MI2S_BCLK_RATE, SNDRV_PCM_STREAM_PLAYBACK);
+		ret = snd_soc_dai_set_sysclk(cpu_dai, Q6AFE_LPASS_CLK_ID_PRI_MI2S_IBIT, bclk, SNDRV_PCM_STREAM_PLAYBACK);
 		if (ret) return ret;
 		ret = snd_soc_dai_set_fmt(cpu_dai, fmt);
 		if (ret) return ret;
 		for_each_rtd_codec_dais(rtd, i, codec_dai) {
 			if (strstr(codec_dai->name, "cs35l41")) {
-				ret = snd_soc_dai_set_sysclk(codec_dai, CS35L41_CLKID_SCLK, MI2S_BCLK_RATE, SND_SOC_CLOCK_IN);
+				ret = snd_soc_dai_set_sysclk(codec_dai, CS35L41_CLKID_SCLK, bclk, SND_SOC_CLOCK_IN);
 				if (ret) return ret;
 			}
 			ret = snd_soc_dai_set_fmt(codec_dai, codec_dai_fmt);
 			if (ret) return ret;
 		}
 		break;
+	}
 	case PRIMARY_MI2S_TX:
 		codec_dai_fmt |= SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_I2S;
 		snd_soc_dai_set_sysclk(cpu_dai, Q6AFE_LPASS_CLK_ID_PRI_MI2S_IBIT, MI2S_BCLK_RATE, SNDRV_PCM_STREAM_CAPTURE);
@@ -232,9 +239,13 @@ static int sm8250_snd_hw_params(struct snd_pcm_substream *substream, struct snd_
 		}
 		ret = snd_soc_dai_set_channel_map(codec_dai, 0, NULL, ARRAY_SIZE(left_slots), rx_slots);
 		if (ret) return ret;
-		ret = snd_soc_dai_set_sysclk(codec_dai, CS35L41_CLKID_SCLK, MI2S_BCLK_RATE, SND_SOC_CLOCK_IN);
+		ret = snd_soc_dai_set_sysclk(codec_dai, CS35L41_CLKID_SCLK,
+			of_machine_is_compatible("lenovo,j716f") ? MI2S_BCLK_RATE_24BIT : MI2S_BCLK_RATE,
+			SND_SOC_CLOCK_IN);
 		if (ret) return ret;
-		ret = snd_soc_component_set_sysclk(codec_dai->component, CS35L41_CLKID_SCLK, 0, MI2S_BCLK_RATE, SND_SOC_CLOCK_IN);
+		ret = snd_soc_component_set_sysclk(codec_dai->component, CS35L41_CLKID_SCLK, 0,
+			of_machine_is_compatible("lenovo,j716f") ? MI2S_BCLK_RATE_24BIT : MI2S_BCLK_RATE,
+			SND_SOC_CLOCK_IN);
 		if (ret) return ret;
 	}
 	return 0;
