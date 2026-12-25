@@ -1013,6 +1013,37 @@ static const struct rpmh_vreg_init_data pm8150_vreg_data[] = {
 	{}
 };
 
+/*
+ * PM8150A exposes a second bank of LDOs (LDO C1..C12) alongside the
+ * LDO A bank that pm8150_vreg_data describes. The vendor tree models them
+ * as separate "rpmh-regulator-ldocN" nodes with resource names ldoc1..ldoc12,
+ * and several peripherals on the Lenovo TB-J716F are wired to that bank -
+ * notably the touch controller's 1.8 V "vdd" rail, which the vendor DTBO
+ * resolves to pm8150a_l1 (ldoc1).
+ *
+ * Upstream only describes the A bank, so a board that needs a C-bank rail
+ * cannot describe it at all: the regulator core rejects the node because
+ * no matching entry exists in the init data. On this board that left the
+ * touch controller without its I/O supply and the I2C bus clamped low.
+ *
+ * The C bank runs straight off VPH_PWR, so no parent supply is required.
+ */
+static const struct rpmh_vreg_init_data pm8150a_ldoc_vreg_data[] = {
+	RPMH_VREG("ldoc1",  "ldoc1",  &pmic5_pldo, "vdd-l1-l2"),
+	RPMH_VREG("ldoc2",  "ldoc2",  &pmic5_pldo, "vdd-l1-l2"),
+	RPMH_VREG("ldoc3",  "ldoc3",  &pmic5_pldo, "vdd-l3"),
+	RPMH_VREG("ldoc4",  "ldoc4",  &pmic5_pldo, "vdd-l4-l5-l6"),
+	RPMH_VREG("ldoc5",  "ldoc5",  &pmic5_pldo, "vdd-l4-l5-l6"),
+	RPMH_VREG("ldoc6",  "ldoc6",  &pmic5_pldo, "vdd-l4-l5-l6"),
+	RPMH_VREG("ldoc7",  "ldoc7",  &pmic5_pldo, "vdd-l7"),
+	RPMH_VREG("ldoc8",  "ldoc8",  &pmic5_pldo, "vdd-l8"),
+	RPMH_VREG("ldoc9",  "ldoc9",  &pmic5_pldo, "vdd-l9-l10"),
+	RPMH_VREG("ldoc10", "ldoc10", &pmic5_pldo, "vdd-l9-l10"),
+	RPMH_VREG("ldoc11", "ldoc11", &pmic5_pldo, "vdd-l11"),
+	RPMH_VREG("ldoc12", "ldoc12", &pmic5_pldo, "vdd-l12"),
+	{}
+};
+
 static const struct rpmh_vreg_init_data pm8150l_vreg_data[] = {
 	RPMH_VREG("smps1",  "smp%s1",  &pmic5_ftsmps510, "vdd-s1"),
 	RPMH_VREG("smps2",  "smp%s2",  &pmic5_ftsmps510, "vdd-s2"),
@@ -1628,6 +1659,10 @@ static const struct of_device_id __maybe_unused rpmh_regulator_match_table[] = {
 	{
 		.compatible = "qcom,pm8150-rpmh-regulators",
 		.data = pm8150_vreg_data,
+	},
+	{
+		.compatible = "qcom,pm8150a-ldoc-rpmh-regulators",
+		.data = pm8150a_ldoc_vreg_data,
 	},
 	{
 		.compatible = "qcom,pm8150l-rpmh-regulators",
