@@ -215,34 +215,18 @@ static int cs35l41_dsp_audio_ev(struct snd_soc_dapm_widget *w,
 {
 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
 	struct cs35l41_private *cs35l41 = snd_soc_component_get_drvdata(component);
-	unsigned int fw_status;
-	int ret;
 
 	switch (event) {
 	case SND_SOC_DAPM_POST_PMU:
-		if (!cs35l41->dsp.cs_dsp.running)
-			return wm_adsp_event(w, kcontrol, event);
-
-		ret = regmap_read(cs35l41->regmap, CS35L41_DSP_MBOX_2, &fw_status);
-		if (ret < 0) {
-			dev_err(cs35l41->dev,
-				"Failed to read firmware status: %d\n", ret);
-			return ret;
-		}
-
-		switch (fw_status) {
-		case CSPL_MBOX_STS_RUNNING:
-		case CSPL_MBOX_STS_PAUSED:
-			break;
-		default:
-			dev_err(cs35l41->dev, "Firmware status is invalid: %u\n",
-				fw_status);
-			return -EINVAL;
-		}
-
-		return cs35l41_set_cspl_mbox_cmd(cs35l41->dev, cs35l41->regmap,
-						 CSPL_MBOX_CMD_RESUME);
+		/*
+		 * Deferred to cs35l41_pcm_prepare() once CPU DAI BCLK is active
+		 * so clockless PCM open/close probes never start Halo DSP.
+		 */
+		return 0;
 	case SND_SOC_DAPM_PRE_PMD:
+		if (!cs35l41->amp_enabled || !cs35l41->dsp.cs_dsp.running)
+			return 0;
+
 		return cs35l41_set_cspl_mbox_cmd(cs35l41->dev, cs35l41->regmap,
 						 CSPL_MBOX_CMD_PAUSE);
 	default:
@@ -514,14 +498,13 @@ static int cs35l41_main_amp_event(struct snd_soc_dapm_widget *w,
 
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
-		regmap_multi_reg_write_bypassed(cs35l41->regmap,
-						cs35l41_pup_patch,
-						ARRAY_SIZE(cs35l41_pup_patch));
-
-		ret = cs35l41_global_enable(cs35l41->dev, cs35l41->regmap, cs35l41->hw_cfg.bst_type,
-					    1, &cs35l41->dsp.cs_dsp);
+		/* Deferred to cs35l41_pcm_prepare() once BCLK is active */
 		break;
 	case SND_SOC_DAPM_POST_PMD:
+		if (!cs35l41->amp_enabled)
+			break;
+
+		cs35l41->amp_enabled = false;
 		ret = cs35l41_global_enable(cs35l41->dev, cs35l41->regmap, cs35l41->hw_cfg.bst_type,
 					    0, &cs35l41->dsp.cs_dsp);
 
@@ -909,6 +892,27 @@ static int cs35l41_set_pdata(struct cs35l41_private *cs35l41)
 	if (ret)
 		return ret;
 
+	/*
+	 * Lenovo J716F: the boost converter target voltage lives in
+	 * BSTCVRT_VCTRL1 and is left at its reset value of 0 by the upstream
+	 * driver. With a target of zero the amplifier is enabled and the DAPM
+	 * path powers up, but the speaker output stays silent because the
+	 * boost never generates a rail. The vendor driver programs it from a
+	 * "cirrus,boost-ctl-millivolt" property using
+	 *     vctl = ((millivolt - 2550) / 100) + 1
+	 * (2550 mV is the converter's floor; the vendor range check accepts
+	 * 2550..11000 mV) and so does this driver when the property is present.
+	 */
+	if (hw_cfg->bst_vctl_mv >= 2550 && hw_cfg->bst_vctl_mv <= 11000) {
+		unsigned int vctl = ((hw_cfg->bst_vctl_mv - 2550) / 100) + 1;
+
+		ret = regmap_update_bits(cs35l41->regmap,
+					 CS35L41_BSTCVRT_VCTRL1,
+					 CS35L41_BST_VCTL_MASK, vctl);
+		if (ret)
+			return ret;
+	}
+
 	/* Optional */
 	if (hw_cfg->dout_hiz <= CS35L41_ASP_DOUT_HIZ_MASK && hw_cfg->dout_hiz >= 0)
 		regmap_update_bits(cs35l41->regmap, CS35L41_SP_HIZ_CTRL, CS35L41_ASP_DOUT_HIZ_MASK,
@@ -953,9 +957,66 @@ static void cs35l41_component_remove(struct snd_soc_component *component)
 	wm_adsp2_component_remove(&cs35l41->dsp, component);
 }
 
+static int cs35l41_pcm_prepare(struct snd_pcm_substream *substream,
+			       struct snd_soc_dai *dai)
+{
+	struct cs35l41_private *cs35l41 = snd_soc_component_get_drvdata(dai->component);
+	unsigned int fw_status;
+	int ret;
+
+	if (substream->stream != SNDRV_PCM_STREAM_PLAYBACK || cs35l41->amp_enabled)
+		return 0;
+
+	regmap_multi_reg_write_bypassed(cs35l41->regmap,
+					cs35l41_pup_patch,
+					ARRAY_SIZE(cs35l41_pup_patch));
+
+	ret = cs35l41_global_enable(cs35l41->dev, cs35l41->regmap,
+				    cs35l41->hw_cfg.bst_type, 1,
+				    &cs35l41->dsp.cs_dsp);
+	if (ret)
+		return ret;
+
+	if (cs35l41->dsp.cs_dsp.booted) {
+		if (!cs35l41->dsp.cs_dsp.running) {
+			ret = wm_adsp_run(&cs35l41->dsp);
+			if (ret)
+				return ret;
+		} else {
+			ret = regmap_read(cs35l41->regmap, CS35L41_DSP_MBOX_2, &fw_status);
+			if (ret < 0) {
+				dev_err(cs35l41->dev,
+					"Failed to read firmware status: %d\n", ret);
+				return ret;
+			}
+
+			switch (fw_status) {
+			case CSPL_MBOX_STS_RUNNING:
+				break;
+			case CSPL_MBOX_STS_PAUSED:
+				ret = cs35l41_set_cspl_mbox_cmd(cs35l41->dev,
+								cs35l41->regmap,
+								CSPL_MBOX_CMD_RESUME);
+				if (ret)
+					return ret;
+				break;
+			default:
+				dev_err(cs35l41->dev,
+					"Firmware status is invalid: %u\n",
+					fw_status);
+				return -EINVAL;
+			}
+		}
+	}
+
+	cs35l41->amp_enabled = true;
+	return 0;
+}
+
 static const struct snd_soc_dai_ops cs35l41_ops = {
 	.set_fmt = cs35l41_set_dai_fmt,
 	.hw_params = cs35l41_pcm_hw_params,
+	.prepare = cs35l41_pcm_prepare,
 	.set_sysclk = cs35l41_dai_set_sysclk,
 	.set_channel_map = cs35l41_set_channel_map,
 };
@@ -1049,6 +1110,12 @@ static int cs35l41_handle_pdata(struct device *dev, struct cs35l41_hw_cfg *hw_cf
 		hw_cfg->bst_cap = val;
 	else
 		hw_cfg->bst_cap = -1;
+
+	ret = device_property_read_u32(dev, "cirrus,boost-ctl-millivolt", &val);
+	if (ret >= 0)
+		hw_cfg->bst_vctl_mv = val;
+	else
+		hw_cfg->bst_vctl_mv = -1;
 
 	ret = device_property_read_u32(dev, "cirrus,asp-sdout-hiz", &val);
 	if (ret >= 0)
@@ -1398,14 +1465,27 @@ EXPORT_SYMBOL_GPL(cs35l41_remove);
 static int cs35l41_runtime_suspend(struct device *dev)
 {
 	struct cs35l41_private *cs35l41 = dev_get_drvdata(dev);
+	unsigned int fw_status = 0;
 
 	dev_dbg(cs35l41->dev, "Runtime suspend\n");
 
 	if (!cs35l41->dsp.preloaded || !cs35l41->dsp.cs_dsp.running)
 		return 0;
 
-	cs35l41_enter_hibernate(dev, cs35l41->regmap, cs35l41->hw_cfg.bst_type);
+	if (regmap_read(cs35l41->regmap, CS35L41_DSP_MBOX_2, &fw_status) ||
+	    fw_status != CSPL_MBOX_STS_PAUSED) {
+		dev_dbg(cs35l41->dev, "DSP not paused (status %u), skipping hibernate\n",
+			fw_status);
+		cs35l41->hibernated = false;
+		return 0;
+	}
 
+	if (cs35l41_enter_hibernate(dev, cs35l41->regmap, cs35l41->hw_cfg.bst_type)) {
+		cs35l41->hibernated = false;
+		return 0;
+	}
+
+	cs35l41->hibernated = true;
 	regcache_cache_only(cs35l41->regmap, true);
 	regcache_mark_dirty(cs35l41->regmap);
 
@@ -1419,8 +1499,10 @@ static int cs35l41_runtime_resume(struct device *dev)
 
 	dev_dbg(cs35l41->dev, "Runtime resume\n");
 
-	if (!cs35l41->dsp.preloaded || !cs35l41->dsp.cs_dsp.running)
+	if (!cs35l41->dsp.preloaded || !cs35l41->dsp.cs_dsp.running || !cs35l41->hibernated)
 		return 0;
+
+	cs35l41->hibernated = false;
 
 	regcache_cache_only(cs35l41->regmap, false);
 

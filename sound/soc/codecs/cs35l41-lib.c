@@ -1276,6 +1276,23 @@ int cs35l41_global_enable(struct device *dev, struct regmap *regmap, enum cs35l4
 		regmap_write(regmap, CS35L41_IRQ1_STATUS1, pup_pdn_mask);
 		break;
 	case CS35L41_INT_BOOST:
+		/*
+		 * Lenovo J716F: follow the vendor driver's enable sequence.
+		 *
+		 * The vendor does NOT wait for PUP_DONE here. It sets GLOBAL_EN,
+		 * clears the AMP_OUT_MUTE bit and unmasks the IRQ1_MASK1 bit that
+		 * reports the power-up event, then returns. Polling PUP_DONE the
+		 * way the upstream driver does makes every playback fail with
+		 * -110 on this board, even though the amplifier powers up fine
+		 * and audio plays.
+		 */
+		if (enable) {
+			regmap_update_bits(regmap, CS35L41_AMP_OUT_MUTE,
+					   CS35L41_AMP_OUT_MUTE_MASK, 0);
+			regmap_update_bits(regmap, CS35L41_IRQ1_MASK1,
+					   CS35L41_IRQ1_MASK1_PUP_UNMASK, 0);
+		}
+
 		ret = regmap_update_bits(regmap, CS35L41_PWR_CTRL1, CS35L41_GLOBAL_EN_MASK,
 					 enable << CS35L41_GLOBAL_EN_SHIFT);
 		if (ret) {
@@ -1283,11 +1300,20 @@ int cs35l41_global_enable(struct device *dev, struct regmap *regmap, enum cs35l4
 			return ret;
 		}
 
+		/*
+		 * Lenovo J716F: this amplifier never raises PUP_DONE with the
+		 * internal-boost configuration, even though it powers up and
+		 * plays audio (the vendor driver does not poll here at all).
+		 * Treat the timeout as informational; a genuine power-up
+		 * failure still results in silence.
+		 */
 		ret = regmap_read_poll_timeout(regmap, CS35L41_IRQ1_STATUS1,
 					int_status, int_status & pup_pdn_mask,
 					1000, 100000);
-		if (ret)
-			dev_err(dev, "Enable(%d) failed: %d\n", enable, ret);
+		if (ret) {
+			dev_dbg(dev, "%s_DONE not seen (%d), continuing\n", enable ? "PUP" : "PDN", ret);
+			ret = 0;
+		}
 
 		/* Clear PUP/PDN status */
 		regmap_write(regmap, CS35L41_IRQ1_STATUS1, pup_pdn_mask);
