@@ -63,7 +63,9 @@ static const uint32_t qcom_compressed_supported_formats[] = {
 	DRM_FORMAT_ARGB8888,
 	DRM_FORMAT_XBGR8888,
 	DRM_FORMAT_XRGB8888,
+	DRM_FORMAT_ABGR2101010,
 	DRM_FORMAT_ARGB2101010,
+	DRM_FORMAT_XBGR2101010,
 	DRM_FORMAT_XRGB2101010,
 	DRM_FORMAT_BGR565,
 
@@ -518,10 +520,16 @@ static const struct dpu_csc_cfg *_dpu_plane_get_csc(struct dpu_plane *pdpu,
 {
 	bool is_10bit = !!(BIT(DPU_SSPP_CSC_10BIT) & pipe->sspp->cap->features);
 	bool full_range = pdpu->base.state && pdpu->base.state->color_range == DRM_COLOR_YCBCR_FULL_RANGE;
-	bool bt709 = !pdpu->base.state || pdpu->base.state->color_encoding != DRM_COLOR_YCBCR_BT601;
+	enum drm_color_encoding enc = pdpu->base.state ?
+				      pdpu->base.state->color_encoding :
+				      DRM_COLOR_YCBCR_BT709;
 
-	if (!MSM_FORMAT_IS_YUV(fmt)) return NULL;
-	if (bt709)
+	if (!MSM_FORMAT_IS_YUV(fmt))
+		return NULL;
+	if (enc == DRM_COLOR_YCBCR_BT2020)
+		return full_range ? (is_10bit ? &dpu_csc10_YUV2RGB_2020F : &dpu_csc_YUV2RGB_2020F) :
+				    (is_10bit ? &dpu_csc10_YUV2RGB_2020L : &dpu_csc_YUV2RGB_2020L);
+	if (enc != DRM_COLOR_YCBCR_BT601)
 		return full_range ? (is_10bit ? &dpu_csc10_YUV2RGB_709F : &dpu_csc_YUV2RGB_709F) :
 				    (is_10bit ? &dpu_csc10_YUV2RGB_709L : &dpu_csc_YUV2RGB_709L);
 	if (full_range)
@@ -1763,7 +1771,9 @@ static struct drm_plane *dpu_plane_init_common(struct drm_device *dev,
 	drm_plane_enable_fb_damage_clips(plane);
 
 	drm_plane_create_color_properties(plane,
-					  BIT(DRM_COLOR_YCBCR_BT601) | BIT(DRM_COLOR_YCBCR_BT709),
+					  BIT(DRM_COLOR_YCBCR_BT601) |
+					  BIT(DRM_COLOR_YCBCR_BT709) |
+					  BIT(DRM_COLOR_YCBCR_BT2020),
 					  BIT(DRM_COLOR_YCBCR_LIMITED_RANGE) | BIT(DRM_COLOR_YCBCR_FULL_RANGE),
 					  DRM_COLOR_YCBCR_BT709, DRM_COLOR_YCBCR_LIMITED_RANGE);
 

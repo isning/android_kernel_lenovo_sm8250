@@ -333,6 +333,19 @@ int msm_drm_kms_init(struct device *dev, const struct drm_driver *drv)
 
 	drm_mode_config_reset(ddev);
 
+	{
+		struct drm_connector_list_iter conn_iter;
+		struct drm_connector *conn;
+
+		drm_connector_list_iter_begin(ddev, &conn_iter);
+		drm_for_each_connector_iter(conn, &conn_iter) {
+			if (conn->connector_type == DRM_MODE_CONNECTOR_DisplayPort &&
+			    conn->state)
+				drm_connector_attach_max_bpc_property(conn, 8, 10);
+		}
+		drm_connector_list_iter_end(&conn_iter);
+	}
+
 	return 0;
 
 err_msm_uninit:

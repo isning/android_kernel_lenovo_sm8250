@@ -66,6 +66,28 @@ static int msm_dp_debug_show(struct seq_file *seq, void *p)
 			drm_mode->clock);
 	seq_printf(seq, "\t\tbpp = %d\n",
 			debug->panel->msm_dp_mode.bpp);
+	seq_printf(seq, "\t\tbpc = %d\n",
+			debug->panel->msm_dp_mode.bpc);
+	seq_printf(seq, "\t\tfec_supported = %d\n",
+			debug->panel->fec_supported);
+	seq_printf(seq, "\t\tdsc_supported = %d\n",
+			debug->panel->dsc_supported);
+	seq_printf(seq, "\t\tdsc_en = %d\n",
+			debug->panel->msm_dp_mode.dsc_en);
+	if (debug->panel->msm_dp_mode.dsc_en) {
+		seq_printf(seq, "\t\tdsc_bpc = %d\n",
+				debug->panel->dsc.bits_per_component);
+		seq_printf(seq, "\t\tdsc_line_buf = %d\n",
+				debug->panel->dsc.line_buf_depth);
+		seq_printf(seq, "\t\tdsc_slices = %dx%dx%d\n",
+				debug->panel->dsc.slice_count,
+				debug->panel->dsc.slice_width,
+				debug->panel->dsc.slice_height);
+		seq_printf(seq, "\t\tdsc_chunk_bytes = %d\n",
+				debug->panel->dsc.slice_chunk_size);
+		seq_printf(seq, "\t\tdsc_bpp_x16 = %d\n",
+				debug->panel->dsc.bits_per_pixel);
+	}
 
 	/* Link Information */
 	seq_printf(seq, "\tdp_link:\n\t\ttest_requested = %d\n",

@@ -7,6 +7,7 @@
 #include "dp_reg.h"
 #include "dp_utils.h"
 
+#include <drm/display/drm_dsc_helper.h>
 #include <drm/drm_connector.h>
 #include <drm/drm_edid.h>
 #include <drm/drm_of.h>
@@ -135,7 +136,178 @@ static int msm_dp_panel_read_dpcd(struct msm_dp_panel *msm_dp_panel)
 
 	msm_dp_panel_read_psr_cap(panel);
 
+	msm_dp_panel->fec_supported = false;
+	msm_dp_panel->dsc_supported = false;
+	msm_dp_panel->fec_dpcd = 0;
+	memset(msm_dp_panel->dsc_dpcd, 0, sizeof(msm_dp_panel->dsc_dpcd));
+
+	if (link_info->revision >= 0x14) {
+		if (drm_dp_dpcd_readb(panel->aux, DP_FEC_CAPABILITY,
+				      &msm_dp_panel->fec_dpcd) == 1)
+			msm_dp_panel->fec_supported =
+				!!(msm_dp_panel->fec_dpcd & DP_FEC_CAPABLE);
+
+		if (msm_dp_panel->fec_supported &&
+		    drm_dp_dpcd_read(panel->aux, DP_DSC_SUPPORT,
+				     msm_dp_panel->dsc_dpcd,
+				     sizeof(msm_dp_panel->dsc_dpcd)) ==
+		    sizeof(msm_dp_panel->dsc_dpcd)) {
+			msm_dp_panel->dsc_supported =
+				drm_dp_sink_supports_dsc(msm_dp_panel->dsc_dpcd);
+		}
+
+		drm_dbg_dp(panel->drm_dev, "fec_supported=%d dsc_supported=%d\n",
+			   msm_dp_panel->fec_supported, msm_dp_panel->dsc_supported);
+	}
+
 	return rc;
+}
+
+u32 msm_dp_panel_get_dsc_bpc(const struct msm_dp_panel *msm_dp_panel,
+			     u32 target_bpc)
+{
+	/*
+	 * SM8250 DPU 6.0 (DSC 1.1) + DP HW v1.2 only implements integer 3:1
+	 * (24 -> 8.0 bpp, 8-bpc, DTO 1/3) DSC compression on DisplayPort;
+	 * 10-bit planes are blended in 10/12-bit LM precision and spatially
+	 * dithered to 8-bpc in DPU PingPong when DSC is active, while modes
+	 * fitting within 4-lane HBR3 (up to 4K@96Hz) use uncompressed 10-bpc.
+	 */
+	return 8;
+}
+
+bool msm_dp_panel_is_dsc_mode(const struct msm_dp_panel *msm_dp_panel,
+			      u32 mode_pclk_khz, bool is_yuv_420,
+			      u32 target_bpc)
+{
+	u64 data_rate_khz;
+	u32 dsc_bpc;
+
+	if (!msm_dp_panel || is_yuv_420 || !msm_dp_panel->dsc_supported)
+		return false;
+
+	if (!msm_dp_panel->link_info.num_lanes || !msm_dp_panel->link_info.rate)
+		return false;
+
+	data_rate_khz = (u64)msm_dp_panel->link_info.num_lanes *
+			msm_dp_panel->link_info.rate * 8;
+	dsc_bpc = msm_dp_panel_get_dsc_bpc(msm_dp_panel, target_bpc);
+
+	/*
+	 * Use uncompressed output whenever the requested bpc (30 bpp at 10 bpc
+	 * up to 4K@96Hz, or 24 bpp at 8 bpc up to 4K@120Hz on 4-lane HBR3) fits
+	 * within the active link; enable 8.0 bpp DSC (3.75:1 at 10 bpc or 3:1
+	 * at 8 bpc) + FEC whenever uncompressed bandwidth exceeds link capacity.
+	 */
+	return (u64)mode_pclk_khz * (dsc_bpc * 3) > data_rate_khz;
+}
+
+static u32 msm_dp_panel_get_dsc_slice_count(const struct msm_dp_panel *msm_dp_panel,
+					    const struct drm_display_mode *mode)
+{
+	u8 slice_caps = msm_dp_panel->dsc_dpcd[DP_DSC_SLICE_CAP_1 - DP_DSC_SUPPORT];
+	u16 max_slice_width = drm_dp_dsc_sink_max_slice_width(msm_dp_panel->dsc_dpcd);
+	u32 slice_count = 0;
+
+	/*
+	 * SM8250 DPU 6.0 pairs 2 DSC 1.1 encoders x 2 soft slices = 4 slices max
+	 * (up to 690 MHz MDP clock per dual-slice encoder). VESA DP 1.4a Table 2-159
+	 * has no throughput code between 1 (340 MP/s) and 2 (400 MP/s), so 4K@160Hz
+	 * sinks (354.4 MP/s/slice at 4x960x16) report code 1 while decoding 4 slices.
+	 */
+	if ((slice_caps & DP_DSC_4_PER_DP_DSC_SINK) &&
+	    mode->hdisplay >= 1920 && !(mode->hdisplay % 4))
+		slice_count = 4;
+	else if ((slice_caps & DP_DSC_2_PER_DP_DSC_SINK) &&
+		 !(mode->hdisplay % 2))
+		slice_count = 2;
+	else if ((slice_caps & DP_DSC_4_PER_DP_DSC_SINK) &&
+		 !(mode->hdisplay % 4))
+		slice_count = 4;
+
+	if (!slice_count)
+		return 0;
+
+	if (max_slice_width && (mode->hdisplay / slice_count) > max_slice_width) {
+		if (slice_count == 2 &&
+		    (slice_caps & DP_DSC_4_PER_DP_DSC_SINK) &&
+		    !(mode->hdisplay % 4) &&
+		    (mode->hdisplay / 4) <= max_slice_width)
+			return 4;
+		return 0;
+	}
+
+	return slice_count;
+}
+
+int msm_dp_panel_dsc_populate(const struct msm_dp_panel *msm_dp_panel,
+			      const struct drm_display_mode *mode,
+			      u32 target_bpc,
+			      struct drm_dsc_config *dsc)
+{
+	u8 sink_line_buf;
+	u32 slice_count;
+	int ret;
+
+	if (!msm_dp_panel || !mode || !dsc || !msm_dp_panel->dsc_supported)
+		return -EINVAL;
+
+	slice_count = msm_dp_panel_get_dsc_slice_count(msm_dp_panel, mode);
+	if (!slice_count)
+		return -EOPNOTSUPP;
+
+	memset(dsc, 0, sizeof(*dsc));
+	dsc->dsc_version_major = 1;
+	dsc->dsc_version_minor = 1;
+	dsc->pic_width = mode->hdisplay;
+	dsc->pic_height = mode->vdisplay;
+	dsc->slice_count = slice_count;
+	dsc->slice_width = mode->hdisplay / slice_count;
+
+	if (!(mode->vdisplay % 16))
+		dsc->slice_height = 16;
+	else if (!(mode->vdisplay % 12))
+		dsc->slice_height = 12;
+	else if (!(mode->vdisplay % 8))
+		dsc->slice_height = 8;
+	else if (!(mode->vdisplay % 20))
+		dsc->slice_height = 20;
+	else
+		dsc->slice_height = 15;
+
+	dsc->bits_per_component = msm_dp_panel_get_dsc_bpc(msm_dp_panel, target_bpc);
+	dsc->bits_per_pixel = 8 << 4;
+	dsc->block_pred_enable =
+		!!(msm_dp_panel->dsc_dpcd[DP_DSC_BLK_PREDICTION_SUPPORT - DP_DSC_SUPPORT] &
+		   DP_DSC_BLK_PREDICTION_IS_SUPPORTED);
+	dsc->simple_422 = 0;
+	dsc->convert_rgb = 1;
+	dsc->vbr_enable = 0;
+
+	drm_dsc_set_const_params(dsc);
+	drm_dsc_set_rc_buf_thresh(dsc);
+
+	ret = drm_dsc_setup_rc_params(dsc, DRM_DSC_1_1_PRE_SCR);
+	if (ret)
+		return ret;
+
+	/*
+	 * VESA DSC 1.1 Table E-5 set range_max_qp[0] = 4 for 10-bpc @ 8-bpp
+	 * (below flatness_min_qp = 7), causing RC buffer overflow/underflow
+	 * (DPCD 0x020f = 0x07) between DPU 6.0 DSC 1.1 HW and DSC 1.2 sinks.
+	 * Align with Qualcomm SM8250 DPU 6.0 (dp_dsc_rc_range_max_qp_1_1) and
+	 * VESA DSC 1.1 SCR / DSC 1.2 by setting range_max_qp[0] = 8.
+	 */
+	if (dsc->bits_per_component == 10 && dsc->bits_per_pixel == (8 << 4))
+		dsc->rc_range_params[0].range_max_qp = 8;
+
+	dsc->initial_scale_value = drm_dsc_initial_scale_value(dsc);
+	sink_line_buf = drm_dp_dsc_sink_line_buf_depth(msm_dp_panel->dsc_dpcd);
+	dsc->line_buf_depth = min_t(u8, dsc->bits_per_component + 1,
+				    sink_line_buf ? sink_line_buf :
+				    (dsc->bits_per_component + 1));
+
+	return drm_dsc_compute_rc_parameters(dsc);
 }
 
 static u32 msm_dp_panel_get_supported_bpp(struct msm_dp_panel *msm_dp_panel,
@@ -143,7 +315,13 @@ static u32 msm_dp_panel_get_supported_bpp(struct msm_dp_panel *msm_dp_panel,
 {
 	const struct msm_dp_link_info *link_info;
 	const u32 max_supported_bpp = 30, min_supported_bpp = 18;
-	u32 bpp, data_rate_khz;
+	u32 bpp, data_rate_khz, target_bpc;
+
+	target_bpc = clamp_t(u32, mode_edid_bpp / 3, 6, 10);
+	if (msm_dp_panel_is_dsc_mode(msm_dp_panel, mode_pclk_khz,
+				     msm_dp_panel->msm_dp_mode.out_fmt_is_yuv_420,
+				     target_bpc))
+		return 24;
 
 	bpp = min(mode_edid_bpp, max_supported_bpp);
 
@@ -475,6 +653,103 @@ void msm_dp_panel_clear_dsc_dto(struct msm_dp_panel *msm_dp_panel)
 	msm_dp_write_p0(panel, MMSS_DP_DSC_DTO, 0x0);
 }
 
+void msm_dp_panel_config_dto_ack(struct msm_dp_panel *msm_dp_panel, bool ack)
+{
+	struct msm_dp_panel_private *panel =
+		container_of(msm_dp_panel, struct msm_dp_panel_private, msm_dp_panel);
+	u32 dsc_dto;
+
+	dsc_dto = msm_dp_read_p0(panel, MMSS_DP_DSC_DTO);
+	if (ack)
+		dsc_dto = BIT(1);
+	else
+		dsc_dto &= ~BIT(1);
+	msm_dp_write_p0(panel, MMSS_DP_DSC_DTO, dsc_dto);
+}
+
+void msm_dp_panel_pps_flush(struct msm_dp_panel *msm_dp_panel)
+{
+	struct msm_dp_panel_private *panel =
+		container_of(msm_dp_panel, struct msm_dp_panel_private, msm_dp_panel);
+	u32 dp_flush;
+
+	dp_flush = msm_dp_read_link(panel, MMSS_DP_FLUSH);
+	dp_flush |= BIT(0);
+	msm_dp_write_link(panel, MMSS_DP_FLUSH, dp_flush);
+}
+
+void msm_dp_panel_config_dsc(struct msm_dp_panel *msm_dp_panel, bool enable)
+{
+	struct msm_dp_panel_private *panel =
+		container_of(msm_dp_panel, struct msm_dp_panel_private, msm_dp_panel);
+	const struct drm_dsc_config *dsc = &msm_dp_panel->dsc;
+	struct drm_dsc_picture_parameter_set pps_payload;
+	const u8 *pps = (const u8 *)&pps_payload;
+	u32 pps_word[22] = { 0 };
+	u8 parity[28] = { 0 };
+	u32 parity_word[7] = { 0 };
+	u32 total_bytes, eol_byte_num, dto_count, reg;
+	const u32 dto_n = 1, dto_d = 3, be_in_lane = 10;
+	int i, idx;
+
+	if (!enable || !msm_dp_panel->msm_dp_mode.dsc_en || !dsc->slice_count) {
+		msm_dp_write_p0(panel, MMSS_DP_DSC_DTO_COUNT, 0x0);
+		msm_dp_write_p0(panel, MMSS_DP_DSC_DTO, 0x0);
+		msm_dp_write_link(panel, REG_DP_COMPRESSION_MODE_CTRL, 0x0);
+		reg = msm_dp_read_link(panel, MMSS_DP_FLUSH) & ~BIT(0);
+		msm_dp_write_link(panel, MMSS_DP_FLUSH, reg);
+		return;
+	}
+
+	memset(&pps_payload, 0, sizeof(pps_payload));
+	drm_dsc_pps_payload_pack(&pps_payload, dsc);
+
+	for (i = 0; i < 22; i++) {
+		idx = i << 2;
+		pps_word[i] = ((u32)pps[idx + 0] << 0) |
+			      ((u32)pps[idx + 1] << 8) |
+			      ((u32)pps[idx + 2] << 16) |
+			      ((u32)pps[idx + 3] << 24);
+		parity[i] = msm_dp_utils_calculate_parity_32(pps_word[i]);
+	}
+
+	for (i = 0; i < 7; i++) {
+		idx = i << 2;
+		parity_word[i] = ((u32)parity[idx + 0] << 0) |
+				 ((u32)parity[idx + 1] << 8) |
+				 ((u32)parity[idx + 2] << 16) |
+				 ((u32)parity[idx + 3] << 24);
+	}
+
+	total_bytes = dsc->slice_count * dsc->slice_chunk_size;
+	eol_byte_num = (3 - (total_bytes % 3)) % 3;
+	dto_count = DIV_ROUND_UP(total_bytes, 6) - 1;
+
+	msm_dp_write_p0(panel, MMSS_DP_DSC_DTO_COUNT, dto_count);
+	msm_dp_write_p0(panel, MMSS_DP_DSC_DTO,
+			BIT(0) | (dto_n << 8) | (dto_d << 16));
+
+	msm_dp_write_link(panel, REG_DP_PPS_HB_0_3, 0x007f1000);
+	msm_dp_write_link(panel, REG_DP_PPS_PB_0_3, 0x00a22300);
+
+	for (i = 0; i < 7; i++)
+		msm_dp_write_link(panel, REG_DP_PPS_PB_4_7 + (i << 2),
+				  parity_word[i]);
+
+	for (i = 0; i < 22; i++)
+		msm_dp_write_link(panel, REG_DP_PPS_PPS_0_3 + (i << 2),
+				  pps_word[i]);
+
+	reg = BIT(0) |
+	      (eol_byte_num << 3) |
+	      ((dsc->slice_count - 1) << 5) |
+	      (be_in_lane << 10) |
+	      ((u32)dsc->slice_chunk_size << 16);
+	msm_dp_write_link(panel, REG_DP_COMPRESSION_MODE_CTRL, reg);
+
+	msm_dp_panel_pps_flush(msm_dp_panel);
+}
+
 static void msm_dp_panel_send_vsc_sdp(struct msm_dp_panel_private *panel, struct dp_sdp *vsc_sdp)
 {
 	u32 header[2];
@@ -493,15 +768,71 @@ static void msm_dp_panel_send_vsc_sdp(struct msm_dp_panel_private *panel, struct
 	}
 }
 
+static void msm_dp_panel_send_hdr_infoframe_sdp(struct msm_dp_panel_private *panel,
+						const struct hdr_metadata_infoframe *info)
+{
+	struct dp_sdp_header hdr_sdp = {
+		.HB0 = 0x00,
+		.HB1 = 0x87, /* CTA-861.G Dynamic Range and Mastering InfoFrame */
+		.HB2 = 0x1d,
+		.HB3 = (0x13 << 2),
+	};
+	u32 header[2];
+	u32 data;
+
+	msm_dp_utils_pack_sdp_header(&hdr_sdp, header);
+
+	msm_dp_write_link(panel, MMSS_DP_VSCEXT_0, header[0]);
+	msm_dp_write_link(panel, MMSS_DP_VSCEXT_1, header[1]);
+
+	data = 0x01 | (0x1a << 8) |
+	       ((u32)info->eotf << 16) |
+	       (((u32)info->metadata_type & 0x7) << 24);
+	msm_dp_write_link(panel, MMSS_DP_VSCEXT_2, data);
+
+	data = (info->display_primaries[0].x & 0xff) |
+	       ((info->display_primaries[0].x >> 8) << 8) |
+	       ((info->display_primaries[0].y & 0xff) << 16) |
+	       ((info->display_primaries[0].y >> 8) << 24);
+	msm_dp_write_link(panel, MMSS_DP_VSCEXT_3, data);
+
+	data = (info->display_primaries[1].x & 0xff) |
+	       ((info->display_primaries[1].x >> 8) << 8) |
+	       ((info->display_primaries[1].y & 0xff) << 16) |
+	       ((info->display_primaries[1].y >> 8) << 24);
+	msm_dp_write_link(panel, MMSS_DP_VSCEXT_4, data);
+
+	data = (info->display_primaries[2].x & 0xff) |
+	       ((info->display_primaries[2].x >> 8) << 8) |
+	       ((info->display_primaries[2].y & 0xff) << 16) |
+	       ((info->display_primaries[2].y >> 8) << 24);
+	msm_dp_write_link(panel, MMSS_DP_VSCEXT_5, data);
+
+	data = (info->white_point.x & 0xff) |
+	       ((info->white_point.x >> 8) << 8) |
+	       ((info->white_point.y & 0xff) << 16) |
+	       ((info->white_point.y >> 8) << 24);
+	msm_dp_write_link(panel, MMSS_DP_VSCEXT_6, data);
+
+	data = (info->max_display_mastering_luminance & 0xff) |
+	       ((info->max_display_mastering_luminance >> 8) << 8) |
+	       ((info->min_display_mastering_luminance & 0xff) << 16) |
+	       ((info->min_display_mastering_luminance >> 8) << 24);
+	msm_dp_write_link(panel, MMSS_DP_VSCEXT_7, data);
+
+	data = (info->max_cll & 0xff) |
+	       ((info->max_cll >> 8) << 8) |
+	       ((info->max_fall & 0xff) << 16) |
+	       ((info->max_fall >> 8) << 24);
+	msm_dp_write_link(panel, MMSS_DP_VSCEXT_8, data);
+	msm_dp_write_link(panel, MMSS_DP_VSCEXT_9, 0x0);
+}
+
 static void msm_dp_panel_update_sdp(struct msm_dp_panel_private *panel)
 {
-	u32 hw_revision = panel->msm_dp_panel.hw_revision;
-
-	if (hw_revision >= DP_HW_VERSION_1_0 &&
-	    hw_revision < DP_HW_VERSION_1_2) {
-		msm_dp_write_link(panel, MMSS_DP_SDP_CFG3, UPDATE_SDP);
-		msm_dp_write_link(panel, MMSS_DP_SDP_CFG3, 0x0);
-	}
+	msm_dp_write_link(panel, MMSS_DP_SDP_CFG3, UPDATE_SDP);
+	msm_dp_write_link(panel, MMSS_DP_SDP_CFG3, 0x0);
+	panel->msm_dp_panel.sdp_flush_pending = true;
 }
 
 void msm_dp_panel_enable_vsc_sdp(struct msm_dp_panel *msm_dp_panel, struct dp_sdp *vsc_sdp)
@@ -560,47 +891,199 @@ void msm_dp_panel_disable_vsc_sdp(struct msm_dp_panel *msm_dp_panel)
 	msm_dp_panel_update_sdp(panel);
 }
 
-static int msm_dp_panel_setup_vsc_sdp_yuv_420(struct msm_dp_panel *msm_dp_panel)
+static enum dp_colorimetry
+msm_dp_panel_map_colorimetry(u32 colorspace, bool is_yuv, bool hdr_en, bool *need_vsc)
 {
-	struct msm_dp_display_mode *msm_dp_mode;
-	struct drm_dp_vsc_sdp vsc_sdp_data;
-	struct dp_sdp vsc_sdp;
-	ssize_t len;
+	*need_vsc = is_yuv || hdr_en || colorspace != DRM_MODE_COLORIMETRY_DEFAULT;
 
-	if (!msm_dp_panel) {
-		DRM_ERROR("invalid input\n");
-		return -EINVAL;
+	if (is_yuv) {
+		switch (colorspace) {
+		case DRM_MODE_COLORIMETRY_BT709_YCC:
+			return DP_COLORIMETRY_BT709_YCC;
+		case DRM_MODE_COLORIMETRY_XVYCC_601:
+			return DP_COLORIMETRY_XVYCC_601;
+		case DRM_MODE_COLORIMETRY_XVYCC_709:
+			return DP_COLORIMETRY_XVYCC_709;
+		case DRM_MODE_COLORIMETRY_SYCC_601:
+			return DP_COLORIMETRY_SYCC_601;
+		case DRM_MODE_COLORIMETRY_OPYCC_601:
+			return DP_COLORIMETRY_OPYCC_601;
+		case DRM_MODE_COLORIMETRY_BT2020_CYCC:
+			return DP_COLORIMETRY_BT2020_CYCC;
+		case DRM_MODE_COLORIMETRY_BT2020_RGB:
+		case DRM_MODE_COLORIMETRY_BT2020_YCC:
+			return DP_COLORIMETRY_BT2020_YCC;
+		default:
+			return hdr_en ? DP_COLORIMETRY_BT2020_YCC :
+					DP_COLORIMETRY_DEFAULT;
+		}
 	}
 
-	msm_dp_mode = &msm_dp_panel->msm_dp_mode;
+	switch (colorspace) {
+	case DRM_MODE_COLORIMETRY_RGB_WIDE_FIXED:
+		return DP_COLORIMETRY_RGB_WIDE_FIXED;
+	case DRM_MODE_COLORIMETRY_RGB_WIDE_FLOAT:
+		return DP_COLORIMETRY_RGB_WIDE_FLOAT;
+	case DRM_MODE_COLORIMETRY_OPRGB:
+		return DP_COLORIMETRY_OPRGB;
+	case DRM_MODE_COLORIMETRY_DCI_P3_RGB_D65:
+	case DRM_MODE_COLORIMETRY_DCI_P3_RGB_THEATER:
+		return DP_COLORIMETRY_DCI_P3_RGB;
+	case DRM_MODE_COLORIMETRY_BT2020_RGB:
+	case DRM_MODE_COLORIMETRY_BT2020_YCC:
+	case DRM_MODE_COLORIMETRY_BT2020_CYCC:
+		return DP_COLORIMETRY_BT2020_RGB;
+	default:
+		return hdr_en ? DP_COLORIMETRY_BT2020_RGB :
+				DP_COLORIMETRY_DEFAULT;
+	}
+}
 
-	memset(&vsc_sdp_data, 0, sizeof(vsc_sdp_data));
+void msm_dp_panel_setup_hdr_sdp(struct msm_dp_panel *msm_dp_panel,
+				const struct drm_connector_state *conn_state,
+				bool force)
+{
+	struct msm_dp_panel_private *panel;
+	const struct hdr_output_metadata *new_meta = NULL;
+	u32 colorspace = DRM_MODE_COLORIMETRY_DEFAULT;
+	u32 active_bpc;
+	bool has_hdr_blob = false;
+	bool is_yuv, need_vsc = false;
+	u32 cfg, cfg2, misc;
+	int i;
 
-	/* VSC SDP header as per table 2-118 of DP 1.4 specification */
-	vsc_sdp_data.sdp_type = DP_SDP_VSC;
-	vsc_sdp_data.revision = 0x05;
-	vsc_sdp_data.length = 0x13;
+	if (!msm_dp_panel)
+		return;
 
-	/* VSC SDP Payload for DB16 */
-	vsc_sdp_data.pixelformat = DP_PIXELFORMAT_YUV420;
-	vsc_sdp_data.colorimetry = DP_COLORIMETRY_DEFAULT;
+	panel = container_of(msm_dp_panel, struct msm_dp_panel_private, msm_dp_panel);
+	active_bpc = msm_dp_panel->msm_dp_mode.bpc ?
+		     msm_dp_panel->msm_dp_mode.bpc :
+		     (msm_dp_panel->msm_dp_mode.bpp ?
+		      (msm_dp_panel->msm_dp_mode.bpp / 3) : 8);
 
-	/* VSC SDP Payload for DB17 */
-	vsc_sdp_data.bpc = msm_dp_mode->bpp / 3;
-	vsc_sdp_data.dynamic_range = DP_DYNAMIC_RANGE_CTA;
-
-	/* VSC SDP Payload for DB18 */
-	vsc_sdp_data.content_type = DP_CONTENT_TYPE_GRAPHICS;
-
-	len = drm_dp_vsc_sdp_pack(&vsc_sdp_data, &vsc_sdp);
-	if (len < 0) {
-		DRM_ERROR("unable to pack vsc sdp\n");
-		return len;
+	if (conn_state) {
+		colorspace = conn_state->colorspace;
+		if (conn_state->hdr_output_metadata &&
+		    conn_state->hdr_output_metadata->length >= sizeof(*new_meta)) {
+			new_meta = conn_state->hdr_output_metadata->data;
+			has_hdr_blob = true;
+		}
 	}
 
-	msm_dp_panel_enable_vsc_sdp(msm_dp_panel, &vsc_sdp);
+	if (!force && msm_dp_panel->hdr_state_valid &&
+	    msm_dp_panel->active_colorspace == colorspace &&
+	    msm_dp_panel->active_bpc == active_bpc &&
+	    msm_dp_panel->hdr_sdp_active == has_hdr_blob &&
+	    (!has_hdr_blob || !memcmp(&msm_dp_panel->hdr_meta, new_meta, sizeof(*new_meta))))
+		return;
 
-	return 0;
+	msm_dp_panel->active_colorspace = colorspace;
+	msm_dp_panel->active_bpc = active_bpc;
+	msm_dp_panel->hdr_sdp_active = has_hdr_blob;
+	if (has_hdr_blob)
+		memcpy(&msm_dp_panel->hdr_meta, new_meta, sizeof(*new_meta));
+	else
+		memset(&msm_dp_panel->hdr_meta, 0, sizeof(msm_dp_panel->hdr_meta));
+	msm_dp_panel->hdr_state_valid = true;
+
+	if (!panel->panel_on)
+		return;
+
+	is_yuv = msm_dp_panel->msm_dp_mode.out_fmt_is_yuv_420;
+	cfg = msm_dp_read_link(panel, MMSS_DP_SDP_CFG);
+	cfg2 = msm_dp_read_link(panel, MMSS_DP_SDP_CFG2);
+	misc = msm_dp_read_link(panel, REG_DP_MISC1_MISC0);
+
+	/* Configure VSC SDP (MMSS_DP_GENERIC0) for YUV420, WCG, or HDR10 */
+	{
+		struct drm_dp_vsc_sdp vsc_sdp_data = { 0 };
+		struct dp_sdp vsc_sdp;
+		enum dp_colorimetry dp_col =
+			msm_dp_panel_map_colorimetry(colorspace, is_yuv,
+						     has_hdr_blob, &need_vsc);
+
+		if (need_vsc) {
+			vsc_sdp_data.sdp_type = DP_SDP_VSC;
+			vsc_sdp_data.revision = 0x05;
+			vsc_sdp_data.length = 0x13;
+			vsc_sdp_data.pixelformat = is_yuv ? DP_PIXELFORMAT_YUV420 :
+							    DP_PIXELFORMAT_RGB;
+			vsc_sdp_data.colorimetry = dp_col;
+			vsc_sdp_data.bpc = active_bpc;
+			vsc_sdp_data.dynamic_range = is_yuv ? DP_DYNAMIC_RANGE_CTA :
+							      DP_DYNAMIC_RANGE_VESA;
+			vsc_sdp_data.content_type = DP_CONTENT_TYPE_GRAPHICS;
+
+			if (drm_dp_vsc_sdp_pack(&vsc_sdp_data, &vsc_sdp) >= 0) {
+				cfg |= GEN0_SDP_EN;
+				cfg2 |= GENERIC0_SDPSIZE_VALID;
+				misc |= DP_MISC1_VSC_SDP;
+				msm_dp_panel_send_vsc_sdp(panel, &vsc_sdp);
+			} else {
+				need_vsc = false;
+			}
+		}
+
+		if (!need_vsc) {
+			cfg &= ~GEN0_SDP_EN;
+			cfg2 &= ~GENERIC0_SDPSIZE_VALID;
+			misc &= ~DP_MISC1_VSC_SDP;
+		}
+		msm_dp_panel->vsc_sdp_active = need_vsc;
+	}
+
+	/* Configure CTA-861.G HDR DRM InfoFrame SDP (MMSS_DP_VSCEXT) */
+	if (has_hdr_blob) {
+		cfg |= VSCEXT_SDP_EN;
+		cfg2 |= EXTN_SDPSIZE_VALID;
+		msm_dp_panel_send_hdr_infoframe_sdp(panel,
+						    &msm_dp_panel->hdr_meta.hdmi_metadata_type1);
+	} else {
+		cfg &= ~VSCEXT_SDP_EN;
+		cfg2 &= ~EXTN_SDPSIZE_VALID;
+		for (i = 2; i <= 9; i++)
+			msm_dp_write_link(panel, MMSS_DP_VSCEXT_0 + (i << 2), 0x0);
+	}
+
+	msm_dp_write_link(panel, MMSS_DP_SDP_CFG, cfg);
+	msm_dp_write_link(panel, MMSS_DP_SDP_CFG2, cfg2);
+	msm_dp_write_link(panel, REG_DP_MISC1_MISC0, misc);
+	msm_dp_panel_update_sdp(panel);
+
+	drm_dbg_dp(panel->drm_dev,
+		   "sdp update: colorspace=%u vsc=%d hdr=%d eotf=%u bpc=%u\n",
+		   colorspace, need_vsc, has_hdr_blob,
+		   has_hdr_blob ? msm_dp_panel->hdr_meta.hdmi_metadata_type1.eotf : 0,
+		   active_bpc);
+}
+
+void msm_dp_panel_disable_hdr_sdp(struct msm_dp_panel *msm_dp_panel)
+{
+	struct msm_dp_panel_private *panel;
+	u32 cfg, cfg2, misc;
+
+	if (!msm_dp_panel)
+		return;
+
+	panel = container_of(msm_dp_panel, struct msm_dp_panel_private, msm_dp_panel);
+	cfg = msm_dp_read_link(panel, MMSS_DP_SDP_CFG);
+	cfg2 = msm_dp_read_link(panel, MMSS_DP_SDP_CFG2);
+	misc = msm_dp_read_link(panel, REG_DP_MISC1_MISC0);
+
+	cfg &= ~(VSCEXT_SDP_EN | GEN0_SDP_EN);
+	cfg2 &= ~(EXTN_SDPSIZE_VALID | GENERIC0_SDPSIZE_VALID);
+	misc &= ~DP_MISC1_VSC_SDP;
+
+	msm_dp_write_link(panel, MMSS_DP_SDP_CFG, cfg);
+	msm_dp_write_link(panel, MMSS_DP_SDP_CFG2, cfg2);
+	msm_dp_write_link(panel, REG_DP_MISC1_MISC0, misc);
+	msm_dp_panel_update_sdp(panel);
+
+	panel->panel_on = false;
+	msm_dp_panel->hdr_state_valid = false;
+	msm_dp_panel->vsc_sdp_active = false;
+	msm_dp_panel->hdr_sdp_active = false;
+	msm_dp_panel->sdp_flush_pending = false;
 }
 
 int msm_dp_panel_timing_cfg(struct msm_dp_panel *msm_dp_panel, bool wide_bus_en)
@@ -672,10 +1155,11 @@ int msm_dp_panel_timing_cfg(struct msm_dp_panel *msm_dp_panel, bool wide_bus_en)
 
 	msm_dp_write_p0(panel, MMSS_DP_INTF_CONFIG, reg);
 
-	if (msm_dp_panel->msm_dp_mode.out_fmt_is_yuv_420)
-		msm_dp_panel_setup_vsc_sdp_yuv_420(msm_dp_panel);
-
 	panel->panel_on = true;
+	msm_dp_panel_setup_hdr_sdp(msm_dp_panel,
+				   msm_dp_panel->connector ?
+				   msm_dp_panel->connector->state : NULL,
+				   true);
 
 	return 0;
 }
@@ -708,13 +1192,45 @@ int msm_dp_panel_init_panel_info(struct msm_dp_panel *msm_dp_panel)
 			drm_mode->vsync_end - drm_mode->vsync_start);
 	drm_dbg_dp(panel->drm_dev, "pixel clock (KHz)=(%d)\n",
 				drm_mode->clock);
-	drm_dbg_dp(panel->drm_dev, "bpp = %d\n", msm_dp_panel->msm_dp_mode.bpp);
+	drm_dbg_dp(panel->drm_dev, "bpp = %d, bpc = %d\n",
+		   msm_dp_panel->msm_dp_mode.bpp,
+		   msm_dp_panel->msm_dp_mode.bpc);
 
-	msm_dp_panel->msm_dp_mode.bpp = msm_dp_panel_get_mode_bpp(msm_dp_panel, msm_dp_panel->msm_dp_mode.bpp,
-						      msm_dp_panel->msm_dp_mode.drm_mode.clock);
+	{
+		u32 target_bpc = msm_dp_panel->msm_dp_mode.bpc ?
+				 msm_dp_panel->msm_dp_mode.bpc :
+				 (msm_dp_panel->msm_dp_mode.bpp ?
+				  (msm_dp_panel->msm_dp_mode.bpp / 3) : 8);
+		u32 link_pclk_khz = msm_dp_panel->msm_dp_mode.out_fmt_is_yuv_420 ?
+				    (drm_mode->clock / 2) : drm_mode->clock;
 
-	drm_dbg_dp(panel->drm_dev, "updated bpp = %d\n",
-				msm_dp_panel->msm_dp_mode.bpp);
+		msm_dp_panel->msm_dp_mode.dsc_en =
+			msm_dp_panel_is_dsc_mode(msm_dp_panel, drm_mode->clock,
+						 msm_dp_panel->msm_dp_mode.out_fmt_is_yuv_420,
+						 target_bpc);
+		if (msm_dp_panel->msm_dp_mode.dsc_en &&
+		    msm_dp_panel_dsc_populate(msm_dp_panel, drm_mode, target_bpc,
+					      &msm_dp_panel->dsc))
+			msm_dp_panel->msm_dp_mode.dsc_en = false;
+
+		if (msm_dp_panel->msm_dp_mode.dsc_en) {
+			msm_dp_panel->msm_dp_mode.bpc =
+				msm_dp_panel->dsc.bits_per_component;
+			msm_dp_panel->msm_dp_mode.bpp = 24;
+		} else {
+			msm_dp_panel->msm_dp_mode.bpp =
+				msm_dp_panel_get_mode_bpp(msm_dp_panel,
+							  target_bpc * 3,
+							  link_pclk_khz);
+			msm_dp_panel->msm_dp_mode.bpc =
+				msm_dp_panel->msm_dp_mode.bpp / 3;
+		}
+	}
+
+	drm_dbg_dp(panel->drm_dev, "updated bpp = %d, bpc = %d, dsc = %d\n",
+		   msm_dp_panel->msm_dp_mode.bpp,
+		   msm_dp_panel->msm_dp_mode.bpc,
+		   msm_dp_panel->msm_dp_mode.dsc_en);
 
 	return 0;
 }

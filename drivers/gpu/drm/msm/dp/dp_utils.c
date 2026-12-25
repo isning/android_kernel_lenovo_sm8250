@@ -74,6 +74,24 @@ u8 msm_dp_utils_calculate_parity(u32 data)
 	return parity_byte;
 }
 
+u8 msm_dp_utils_calculate_parity_32(u32 data)
+{
+	u8 x0 = 0;
+	u8 x1 = 0;
+	u8 ci = 0;
+	u8 iData = 0;
+	u8 i;
+
+	for (i = 0; i < 8; i++) {
+		iData = (data >> (i * 4)) & 0xF;
+		ci = iData ^ x1;
+		x1 = x0 ^ msm_dp_utils_get_g1_value(ci);
+		x0 = msm_dp_utils_get_g0_value(ci);
+	}
+
+	return x1 | (x0 << 4);
+}
+
 void msm_dp_utils_pack_sdp_header(struct dp_sdp_header *sdp_header, u32 header_buff[2])
 {
 	header_buff[0] = FIELD_PREP(HEADER_0_MASK, sdp_header->HB0) |

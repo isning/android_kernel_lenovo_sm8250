@@ -1583,17 +1583,17 @@ static enum drm_mode_status dpu_crtc_mode_valid(struct drm_crtc *crtc,
 	    mode->hdisplay > dpu_kms->catalog->caps->max_mixer_width)
 		return MODE_BAD_HVALUE;
 
-	adjusted_mode_clk = dpu_core_perf_adjusted_mode_clk(mode->clock,
-							    dpu_kms->perf.perf_cfg);
+	adjusted_mode_clk = (u64)mode->hdisplay * mode->vtotal *
+			    drm_mode_vrefresh(mode);
 
 	if (dpu_kms->catalog->caps->has_3d_merge)
-		adjusted_mode_clk /= 2;
+		do_div(adjusted_mode_clk, 2);
 
 	/*
-	 * The given mode, adjusted for the perf clock factor, should not exceed
-	 * the max core clock rate
+	 * Validate per-mixer active pixel throughput against max_core_clk_rate,
+	 * matching _dpu_plane_calc_clk() for dual-LM 4K high-refresh modes.
 	 */
-	if (dpu_kms->perf.max_core_clk_rate < adjusted_mode_clk * 1000)
+	if (dpu_kms->perf.max_core_clk_rate < adjusted_mode_clk)
 		return MODE_CLOCK_HIGH;
 
 	/*

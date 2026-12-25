@@ -828,7 +828,11 @@ static int msm_dp_display_set_mode(struct msm_dp *msm_dp_display,
 
 	drm_mode_copy(&dp->panel->msm_dp_mode.drm_mode, &mode->drm_mode);
 	dp->panel->msm_dp_mode.bpp = mode->bpp;
+	dp->panel->msm_dp_mode.bpc = mode->bpc;
+	dp->panel->msm_dp_mode.h_active_low = mode->h_active_low;
+	dp->panel->msm_dp_mode.v_active_low = mode->v_active_low;
 	dp->panel->msm_dp_mode.out_fmt_is_yuv_420 = mode->out_fmt_is_yuv_420;
+	dp->panel->msm_dp_mode.dsc_en = mode->dsc_en;
 	msm_dp_panel_init_panel_info(dp->panel);
 	return 0;
 }
@@ -913,6 +917,37 @@ static int msm_dp_display_disable(struct msm_dp_display_private *dp)
 	return 0;
 }
 
+static u32 msm_dp_resolve_target_bpc(const struct msm_dp *msm_dp_display,
+				     const struct drm_connector_state *conn_state)
+{
+	const struct msm_dp_display_private *dp;
+	u32 bpc = 8;
+
+	if (!msm_dp_display || !msm_dp_display->connector)
+		return 8;
+
+	dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
+	if (dp->panel && dp->panel->video_test && dp->link) {
+		u32 test_bpp = msm_dp_link_bit_depth_to_bpp(dp->link->test_video.test_bit_depth);
+
+		if (test_bpp)
+			return clamp_t(u32, test_bpp / 3, 6, 10);
+	}
+
+	if (msm_dp_display->connector->display_info.bpc)
+		bpc = msm_dp_display->connector->display_info.bpc;
+
+	if (!conn_state)
+		conn_state = msm_dp_display->connector->state;
+
+	if (conn_state && conn_state->max_requested_bpc)
+		bpc = min_t(u32, msm_dp_display->connector->display_info.bpc ?
+				 bpc : 10,
+			    conn_state->max_requested_bpc);
+
+	return clamp_t(u32, bpc, 6, 10);
+}
+
 /**
  * msm_dp_bridge_mode_valid - callback to determine if specified mode is valid
  * @bridge: Pointer to drm bridge structure
@@ -928,6 +963,7 @@ enum drm_mode_status msm_dp_bridge_mode_valid(struct drm_bridge *bridge,
 	struct msm_dp_display_private *msm_dp_display;
 	struct msm_dp_link_info *link_info;
 	u32 mode_rate_khz = 0, supported_rate_khz = 0, mode_bpp = 0;
+	u32 target_bpc;
 	struct msm_dp *dp;
 	int mode_pclk_khz = mode->clock;
 	int link_pclk_khz;
@@ -956,6 +992,29 @@ enum drm_mode_status msm_dp_bridge_mode_valid(struct drm_bridge *bridge,
 
 	if (is_yuv_420 || msm_dp_display->wide_bus_supported)
 		mode_pclk_khz /= 2;
+
+	target_bpc = msm_dp_resolve_target_bpc(dp, NULL);
+	if (msm_dp_is_dsc_mode(dp, mode, NULL)) {
+		struct drm_dsc_config dsc_tmp;
+		u64 fec_link_khz;
+
+		if (mode_pclk_khz > DP_MAX_DSC_PIXEL_CLK_KHZ)
+			return MODE_CLOCK_HIGH;
+
+		if (msm_dp_panel_dsc_populate(msm_dp_display->panel, mode,
+					      target_bpc, &dsc_tmp))
+			return MODE_BAD;
+
+		/* Compressed 8.0 bpp + EOC overhead across 0.976x FEC link capacity */
+		fec_link_khz = div_u64((u64)link_info->num_lanes *
+				       link_info->rate * 8 * 976, 1000);
+		if ((u64)link_pclk_khz * 8 *
+		    (mode->hdisplay + dsc_tmp.slice_count * link_info->num_lanes) >
+		    fec_link_khz * mode->hdisplay)
+			return MODE_BAD;
+
+		return MODE_OK;
+	}
 
 	if (mode_pclk_khz > DP_MAX_PIXEL_CLK_KHZ)
 		return MODE_CLOCK_HIGH;
@@ -1517,10 +1576,112 @@ void __exit msm_dp_unregister(void)
 	platform_driver_unregister(&msm_dp_display_driver);
 }
 
+bool msm_dp_is_dsc_mode(const struct msm_dp *msm_dp_display,
+			const struct drm_display_mode *mode,
+			const struct drm_connector_state *conn_state)
+{
+	const struct msm_dp_display_private *dp;
+	u32 target_bpc;
+	bool is_yuv_420;
+
+	if (!msm_dp_display || !mode || !msm_dp_display->connector)
+		return false;
+
+	dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
+	if (!dp->wide_bus_supported)
+		return false;
+
+	is_yuv_420 = drm_mode_is_420_only(&msm_dp_display->connector->display_info, mode);
+	target_bpc = msm_dp_resolve_target_bpc(msm_dp_display, conn_state);
+	return msm_dp_panel_is_dsc_mode(dp->panel, mode->clock, is_yuv_420,
+					target_bpc);
+}
+
+struct drm_dsc_config *msm_dp_get_dsc_config(struct msm_dp *msm_dp_display,
+					     const struct drm_display_mode *mode,
+					     const struct drm_connector_state *conn_state)
+{
+	struct msm_dp_display_private *dp;
+	u32 target_bpc;
+
+	if (!msm_dp_is_dsc_mode(msm_dp_display, mode, conn_state))
+		return NULL;
+
+	dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
+	target_bpc = msm_dp_resolve_target_bpc(msm_dp_display, conn_state);
+	if (msm_dp_panel_dsc_populate(dp->panel, mode, target_bpc,
+				      &dp->panel->dsc))
+		return NULL;
+
+	return &dp->panel->dsc;
+}
+
+void msm_dp_pps_flush(struct msm_dp *msm_dp_display)
+{
+	struct msm_dp_display_private *dp;
+
+	if (!msm_dp_display)
+		return;
+
+	dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
+	if (dp->panel && dp->panel->msm_dp_mode.dsc_en)
+		msm_dp_panel_pps_flush(dp->panel);
+}
+
+u32 msm_dp_get_active_bpc(const struct msm_dp *msm_dp_display)
+{
+	const struct msm_dp_display_private *dp;
+
+	if (!msm_dp_display)
+		return 8;
+
+	dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
+	if (dp->msm_dp_mode.bpc)
+		return dp->msm_dp_mode.bpc;
+	if (dp->panel && dp->panel->msm_dp_mode.bpc)
+		return dp->panel->msm_dp_mode.bpc;
+	if (dp->msm_dp_mode.bpp)
+		return dp->msm_dp_mode.bpp / 3;
+	if (dp->panel && dp->panel->msm_dp_mode.bpp)
+		return dp->panel->msm_dp_mode.bpp / 3;
+
+	return 8;
+}
+
+void msm_dp_update_hdr(struct msm_dp *msm_dp_display,
+		       const struct drm_connector_state *conn_state)
+{
+	struct msm_dp_display_private *dp;
+
+	if (!msm_dp_display || !conn_state)
+		return;
+
+	dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
+	if (dp->panel)
+		msm_dp_panel_setup_hdr_sdp(dp->panel, conn_state, false);
+}
+
 bool msm_dp_needs_periph_flush(const struct msm_dp *msm_dp_display,
 			       const struct drm_display_mode *mode)
 {
-	return drm_mode_is_420_only(&msm_dp_display->connector->display_info, mode);
+	const struct msm_dp_display_private *dp;
+	bool sdp_pending = false;
+
+	if (!msm_dp_display)
+		return false;
+
+	dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
+	if (dp->panel) {
+		sdp_pending = dp->panel->vsc_sdp_active ||
+			      dp->panel->hdr_sdp_active ||
+			      dp->panel->sdp_flush_pending ||
+			      dp->panel->msm_dp_mode.dsc_en;
+		dp->panel->sdp_flush_pending = false;
+	}
+
+	return drm_mode_is_420_only(&msm_dp_display->connector->display_info, mode) ||
+	       msm_dp_is_dsc_mode(msm_dp_display, mode, NULL) ||
+	       sdp_pending;
 }
 
 bool msm_dp_wide_bus_available(const struct msm_dp *msm_dp_display)
@@ -1711,19 +1872,15 @@ void msm_dp_bridge_mode_set(struct drm_bridge *drm_bridge,
 	struct msm_dp *dp = msm_dp_bridge->msm_dp_display;
 	struct msm_dp_display_private *msm_dp_display;
 	struct msm_dp_panel *msm_dp_panel;
+	u32 target_bpc, link_pclk_khz;
 
 	msm_dp_display = container_of(dp, struct msm_dp_display_private, msm_dp_display);
 	msm_dp_panel = msm_dp_display->panel;
 
 	memset(&msm_dp_display->msm_dp_mode, 0x0, sizeof(struct msm_dp_display_mode));
 
-	if (msm_dp_display_check_video_test(dp))
-		msm_dp_display->msm_dp_mode.bpp = msm_dp_display_get_test_bpp(dp);
-	else /* Default num_components per pixel = 3 */
-		msm_dp_display->msm_dp_mode.bpp = dp->connector->display_info.bpc * 3;
-
-	if (!msm_dp_display->msm_dp_mode.bpp)
-		msm_dp_display->msm_dp_mode.bpp = 24; /* Default bpp */
+	target_bpc = msm_dp_resolve_target_bpc(dp, dp->connector ?
+						   dp->connector->state : NULL);
 
 	drm_mode_copy(&msm_dp_display->msm_dp_mode.drm_mode, adjusted_mode);
 
@@ -1736,6 +1893,31 @@ void msm_dp_bridge_mode_set(struct drm_bridge *drm_bridge,
 	msm_dp_display->msm_dp_mode.out_fmt_is_yuv_420 =
 		drm_mode_is_420_only(&dp->connector->display_info, adjusted_mode) &&
 		msm_dp_panel->vsc_sdp_supported;
+
+	msm_dp_display->msm_dp_mode.dsc_en =
+		msm_dp_panel_is_dsc_mode(msm_dp_panel, adjusted_mode->clock,
+					 msm_dp_display->msm_dp_mode.out_fmt_is_yuv_420,
+					 target_bpc);
+	if (msm_dp_display->msm_dp_mode.dsc_en &&
+	    msm_dp_panel_dsc_populate(msm_dp_panel, adjusted_mode,
+				      target_bpc, &msm_dp_panel->dsc))
+		msm_dp_display->msm_dp_mode.dsc_en = false;
+
+	if (msm_dp_display->msm_dp_mode.dsc_en) {
+		msm_dp_display->msm_dp_mode.bpc =
+			msm_dp_panel->dsc.bits_per_component;
+		msm_dp_display->msm_dp_mode.bpp = 24;
+	} else {
+		link_pclk_khz = msm_dp_display->msm_dp_mode.out_fmt_is_yuv_420 ?
+				(adjusted_mode->clock / 2) : adjusted_mode->clock;
+		msm_dp_display->msm_dp_mode.bpp =
+			msm_dp_panel_get_mode_bpp(msm_dp_panel, target_bpc * 3,
+						  link_pclk_khz);
+		if (!msm_dp_display->msm_dp_mode.bpp)
+			msm_dp_display->msm_dp_mode.bpp = 24;
+		msm_dp_display->msm_dp_mode.bpc =
+			msm_dp_display->msm_dp_mode.bpp / 3;
+	}
 
 	/* populate wide_bus_support to different layers */
 	msm_dp_display->ctrl->wide_bus_en =

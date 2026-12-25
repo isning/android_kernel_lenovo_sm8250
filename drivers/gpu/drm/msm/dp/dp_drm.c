@@ -372,8 +372,12 @@ struct drm_connector *msm_dp_drm_connector_init(struct msm_dp *msm_dp_display,
 	if (IS_ERR(connector))
 		return connector;
 
-	if (!msm_dp_display->is_edp)
+	if (!msm_dp_display->is_edp) {
 		drm_connector_attach_dp_subconnector_property(connector);
+		if (!drm_mode_create_dp_colorspace_property(connector, 0))
+			drm_connector_attach_colorspace_property(connector);
+		drm_connector_attach_hdr_output_metadata_property(connector);
+	}
 
 	drm_connector_attach_encoder(connector, encoder);
 

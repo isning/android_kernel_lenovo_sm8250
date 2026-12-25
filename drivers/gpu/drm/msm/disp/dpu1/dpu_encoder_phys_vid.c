@@ -12,6 +12,7 @@
 #include "disp/msm_disp_snapshot.h"
 
 #include <drm/display/drm_dsc_helper.h>
+#include "msm_dsc_helper.h"
 #include <drm/drm_managed.h>
 
 #define DPU_DEBUG_VIDENC(e, fmt, ...) DPU_DEBUG("enc%d intf%d " fmt, \
@@ -88,8 +89,9 @@ static void drm_mode_to_intf_timing_params(
 	timing->underflow_clr = 0xff;
 	timing->hsync_skew = mode->hskew;
 
-	/* DSI controller cannot handle active-low sync signals. */
-	if (phys_enc->hw_intf->cap->type == INTF_DSI) {
+	/* DSI and DP controllers require active-high internal INTF sync signals. */
+	if (phys_enc->hw_intf->cap->type == INTF_DSI ||
+	    phys_enc->hw_intf->cap->type == INTF_DP) {
 		timing->hsync_polarity = 0;
 		timing->vsync_polarity = 0;
 	}
@@ -126,7 +128,12 @@ static void drm_mode_to_intf_timing_params(
 	 * timing parameters by compression ratio. bits of 3 components(R/G/B)
 	 * is compressed into bits of 1 pixel.
 	 */
-	if (phys_enc->hw_intf->cap->type != INTF_DP && timing->compression_en) {
+	if (phys_enc->hw_intf->cap->type == INTF_DP && timing->compression_en) {
+		struct drm_dsc_config *dsc =
+			dpu_encoder_get_dsc_config(phys_enc->parent);
+		if (dsc)
+			timing->dce_bytes_per_line = msm_dsc_get_bytes_per_line(dsc);
+	} else if (phys_enc->hw_intf->cap->type != INTF_DP && timing->compression_en) {
 		struct drm_dsc_config *dsc =
 		       dpu_encoder_get_dsc_config(phys_enc->parent);
 		/*

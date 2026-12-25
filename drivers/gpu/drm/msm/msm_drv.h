@@ -360,6 +360,16 @@ void msm_dp_snapshot(struct msm_disp_state *disp_state, struct msm_dp *dp_displa
 bool msm_dp_needs_periph_flush(const struct msm_dp *dp_display,
 			       const struct drm_display_mode *mode);
 bool msm_dp_wide_bus_available(const struct msm_dp *dp_display);
+bool msm_dp_is_dsc_mode(const struct msm_dp *dp_display,
+			const struct drm_display_mode *mode,
+			const struct drm_connector_state *conn_state);
+struct drm_dsc_config *msm_dp_get_dsc_config(struct msm_dp *dp_display,
+					     const struct drm_display_mode *mode,
+					     const struct drm_connector_state *conn_state);
+void msm_dp_pps_flush(struct msm_dp *dp_display);
+u32 msm_dp_get_active_bpc(const struct msm_dp *dp_display);
+void msm_dp_update_hdr(struct msm_dp *dp_display,
+		       const struct drm_connector_state *conn_state);
 
 #else
 static inline int __init msm_dp_register(void)
@@ -390,6 +400,34 @@ static inline bool msm_dp_needs_periph_flush(const struct msm_dp *dp_display,
 static inline bool msm_dp_wide_bus_available(const struct msm_dp *dp_display)
 {
 	return false;
+}
+
+static inline bool msm_dp_is_dsc_mode(const struct msm_dp *dp_display,
+				      const struct drm_display_mode *mode,
+				      const struct drm_connector_state *conn_state)
+{
+	return false;
+}
+
+static inline struct drm_dsc_config *msm_dp_get_dsc_config(struct msm_dp *dp_display,
+							   const struct drm_display_mode *mode,
+							   const struct drm_connector_state *conn_state)
+{
+	return NULL;
+}
+
+static inline void msm_dp_pps_flush(struct msm_dp *dp_display)
+{
+}
+
+static inline u32 msm_dp_get_active_bpc(const struct msm_dp *dp_display)
+{
+	return 8;
+}
+
+static inline void msm_dp_update_hdr(struct msm_dp *dp_display,
+				     const struct drm_connector_state *conn_state)
+{
 }
 
 #endif
