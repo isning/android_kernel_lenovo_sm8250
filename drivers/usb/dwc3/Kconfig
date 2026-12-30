@@ -200,4 +200,8 @@ config USB_DWC3_GENERIC_PLAT
 	  the dwc3 child node in the device tree.
 	  Say 'Y' or 'M' here if your platform integrates DWC3 in a similar way.
 
+config USB_DWC3_QCOM_J716F
+	tristate "Lenovo TB-J716F Qualcomm DWC3 Wrapper"
+	depends on ARCH_QCOM && OF
+
 endif
