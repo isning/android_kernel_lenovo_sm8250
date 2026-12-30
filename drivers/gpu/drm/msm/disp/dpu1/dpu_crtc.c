@@ -14,6 +14,7 @@
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_blend.h>
+#include <drm/drm_color_mgmt.h>
 #include <drm/drm_crtc.h>
 #include <drm/drm_flip_work.h>
 #include <drm/drm_framebuffer.h>
@@ -812,38 +813,62 @@ static void _dpu_crtc_get_pcc_coeff(struct drm_crtc_state *state,
 	cfg->b.b = CONVERT_S3_15(ctm->matrix[8]);
 }
 
+static void _dpu_crtc_get_gc_lut(struct drm_crtc_state *state, struct dpu_hw_gc_lut *gc_lut)
+{
+	struct drm_color_lut *lut = (struct drm_color_lut *)state->gamma_lut->data;
+	u32 even, odd;
+	int i;
+	if (!lut) return;
+	for (i = 0; i < PGC_TBL_LEN; i++) {
+		even = drm_color_lut_extract(lut[i * 2].green, 10);
+		odd = drm_color_lut_extract(lut[i * 2 + 1].green, 10);
+		gc_lut->c0[i] = even | (odd << 16);
+		even = drm_color_lut_extract(lut[i * 2].blue, 10);
+		odd = drm_color_lut_extract(lut[i * 2 + 1].blue, 10);
+		gc_lut->c1[i] = even | (odd << 16);
+		even = drm_color_lut_extract(lut[i * 2].red, 10);
+		odd = drm_color_lut_extract(lut[i * 2 + 1].red, 10);
+		gc_lut->c2[i] = even | (odd << 16);
+	}
+	gc_lut->flags = 0;
+}
+
 static void _dpu_crtc_setup_cp_blocks(struct drm_crtc *crtc)
 {
 	struct drm_crtc_state *state = crtc->state;
 	struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc->state);
 	struct dpu_crtc_mixer *mixer = cstate->mixers;
 	struct dpu_hw_pcc_cfg cfg;
+	struct dpu_hw_gc_lut *gc_lut = NULL;
 	struct dpu_hw_ctl *ctl;
 	struct dpu_hw_dspp *dspp;
 	int i;
 
-
 	if (!state->color_mgmt_changed && !drm_atomic_crtc_needs_modeset(state))
 		return;
 
+	if (state->gamma_lut) {
+		gc_lut = kzalloc(sizeof(*gc_lut), GFP_ATOMIC);
+		if (gc_lut) _dpu_crtc_get_gc_lut(state, gc_lut);
+	}
 	for (i = 0; i < cstate->num_mixers; i++) {
 		ctl = mixer[i].lm_ctl;
 		dspp = mixer[i].hw_dspp;
-
-		if (!dspp || !dspp->ops.setup_pcc)
-			continue;
-
-		if (!state->ctm) {
-			dspp->ops.setup_pcc(dspp, NULL);
-		} else {
-			_dpu_crtc_get_pcc_coeff(state, &cfg);
-			dspp->ops.setup_pcc(dspp, &cfg);
+		if (!dspp) continue;
+		if (dspp->ops.setup_pcc) {
+			if (!state->ctm) dspp->ops.setup_pcc(dspp, NULL);
+			else { _dpu_crtc_get_pcc_coeff(state, &cfg); dspp->ops.setup_pcc(dspp, &cfg); }
+			ctl->ops.update_pending_flush_dspp(ctl, mixer[i].hw_dspp->idx, DPU_DSPP_PCC);
 		}
-
-		/* stage config flush mask */
-		ctl->ops.update_pending_flush_dspp(ctl,
-			mixer[i].hw_dspp->idx, DPU_DSPP_PCC);
+		if (dspp->ops.setup_gc) {
+			if (state->gamma_lut && gc_lut)
+				dspp->ops.setup_gc(dspp, gc_lut);
+			else
+				dspp->ops.setup_gc(dspp, NULL);
+			ctl->ops.update_pending_flush_dspp(ctl, mixer[i].hw_dspp->idx, DPU_DSPP_GC);
+		}
 	}
+	kfree(gc_lut);
 }
 
 static void dpu_crtc_atomic_begin(struct drm_crtc *crtc,
@@ -1360,7 +1385,7 @@ static struct msm_display_topology dpu_crtc_get_topology(
 	else
 		topology.num_lm = 1;
 
-	if (crtc_state->ctm)
+	if (crtc_state->ctm || crtc_state->gamma_lut)
 		topology.num_dspp = topology.num_lm;
 
 	return topology;
@@ -1522,8 +1547,8 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 
 	rc = dpu_core_perf_crtc_check(crtc, crtc_state);
 	if (rc) {
-		DPU_ERROR("crtc%d failed performance check %d\n",
-				crtc->base.id, rc);
+		DRM_DEBUG_ATOMIC("crtc%d failed performance check %d\n",
+				 crtc->base.id, rc);
 		return rc;
 	}
 
@@ -1543,17 +1568,17 @@ static enum drm_mode_status dpu_crtc_mode_valid(struct drm_crtc *crtc,
 	    mode->hdisplay > dpu_kms->catalog->caps->max_mixer_width)
 		return MODE_BAD_HVALUE;
 
-	adjusted_mode_clk = dpu_core_perf_adjusted_mode_clk(mode->clock,
-							    dpu_kms->perf.perf_cfg);
+	adjusted_mode_clk = (u64)mode->hdisplay * mode->vtotal *
+			    drm_mode_vrefresh(mode);
 
 	if (dpu_kms->catalog->caps->has_3d_merge)
-		adjusted_mode_clk /= 2;
+		do_div(adjusted_mode_clk, 2);
 
 	/*
-	 * The given mode, adjusted for the perf clock factor, should not exceed
-	 * the max core clock rate
+	 * Validate per-mixer active pixel throughput against max_core_clk_rate,
+	 * matching _dpu_plane_calc_clk() for dual-LM 4K high-refresh modes.
 	 */
-	if (dpu_kms->perf.max_core_clk_rate < adjusted_mode_clk * 1000)
+	if (dpu_kms->perf.max_core_clk_rate < adjusted_mode_clk)
 		return MODE_CLOCK_HIGH;
 
 	/*
@@ -1835,8 +1860,14 @@ struct drm_crtc *dpu_crtc_init(struct drm_device *dev, struct drm_plane *plane,
 
 	drm_crtc_helper_add(crtc, &dpu_crtc_helper_funcs);
 
-	if (dpu_kms->catalog->dspp_count)
-		drm_crtc_enable_color_mgmt(crtc, 0, true, 0);
+	if (dpu_kms->catalog->dspp_count) {
+		if (dpu_kms->catalog->dspp[0].sblk->gc.base) {
+			drm_mode_crtc_set_gamma_size(crtc, DPU_GAMMA_LUT_SIZE);
+			drm_crtc_enable_color_mgmt(crtc, 0, true, DPU_GAMMA_LUT_SIZE);
+		} else {
+			drm_crtc_enable_color_mgmt(crtc, 0, true, 0);
+		}
+	}
 
 	/* save user friendly CRTC name for later */
 	snprintf(dpu_crtc->name, DPU_CRTC_NAME_SIZE, "crtc%u", crtc->base.id);

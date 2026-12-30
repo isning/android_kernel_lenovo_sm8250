@@ -181,7 +181,10 @@ static void dpu_hw_intf_setup_timing_engine(struct dpu_hw_intf *intf,
 	if (p->wide_bus_en && !dp_intf)
 		data_width = p->width >> 1;
 
-	/* TODO: handle DSC+DP case, we only handle DSC+DSI case so far */
+	if (dp_intf && p->compression_en && p->dce_bytes_per_line)
+		data_width = DIV_ROUND_UP(p->dce_bytes_per_line,
+					  p->wide_bus_en ? 6 : 3);
+
 	if (p->compression_en && !dp_intf &&
 	    intf->mdss_ver->core_major_ver >= 7)
 		intf_cfg2 |= INTF_CFG2_DCE_DATA_COMPRESS;
@@ -190,6 +193,8 @@ static void dpu_hw_intf_setup_timing_engine(struct dpu_hw_intf *intf,
 	hsync_data_end_x =  hsync_start_x + data_width - 1;
 
 	display_data_hctl = (hsync_data_end_x << 16) | hsync_data_start_x;
+	if (dp_intf && p->compression_en)
+		active_data_hctl = display_data_hctl;
 
 	if (dp_intf) {
 		/* DP timing adjustment */

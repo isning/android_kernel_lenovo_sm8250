@@ -6,6 +6,8 @@
 #ifndef _DP_PANEL_H_
 #define _DP_PANEL_H_
 
+#include <drm/display/drm_dsc.h>
+#include <drm/drm_connector.h>
 #include <drm/drm_modes.h>
 #include <drm/msm_drm.h>
 
@@ -17,9 +19,11 @@ struct edid;
 struct msm_dp_display_mode {
 	struct drm_display_mode drm_mode;
 	u32 bpp;
+	u32 bpc;
 	u32 h_active_low;
 	u32 v_active_low;
 	bool out_fmt_is_yuv_420;
+	bool dsc_en;
 };
 
 struct msm_dp_panel_psr {
@@ -30,6 +34,8 @@ struct msm_dp_panel_psr {
 struct msm_dp_panel {
 	/* dpcd raw data */
 	u8 dpcd[DP_RECEIVER_CAP_SIZE];
+	u8 dsc_dpcd[DP_DSC_RECEIVER_CAP_SIZE];
+	u8 fec_dpcd;
 	u8 downstream_ports[DP_MAX_DOWNSTREAM_PORTS];
 
 	struct msm_dp_link_info link_info;
@@ -39,7 +45,17 @@ struct msm_dp_panel {
 	struct msm_dp_panel_psr psr_cap;
 	bool video_test;
 	bool vsc_sdp_supported;
+	bool fec_supported;
+	bool dsc_supported;
+	struct drm_dsc_config dsc;
 	u32 hw_revision;
+	u32 active_colorspace;
+	u32 active_bpc;
+	bool vsc_sdp_active;
+	bool hdr_sdp_active;
+	bool sdp_flush_pending;
+	bool hdr_state_valid;
+	struct hdr_output_metadata hdr_meta;
 
 	u32 max_dp_lanes;
 	u32 max_dp_link_rate;
@@ -60,9 +76,25 @@ void msm_dp_panel_handle_sink_request(struct msm_dp_panel *msm_dp_panel);
 void msm_dp_panel_tpg_config(struct msm_dp_panel *msm_dp_panel, bool enable);
 
 void msm_dp_panel_clear_dsc_dto(struct msm_dp_panel *msm_dp_panel);
+u32 msm_dp_panel_get_dsc_bpc(const struct msm_dp_panel *msm_dp_panel,
+			     u32 target_bpc);
+bool msm_dp_panel_is_dsc_mode(const struct msm_dp_panel *msm_dp_panel,
+			      u32 mode_pclk_khz, bool is_yuv_420,
+			      u32 target_bpc);
+int msm_dp_panel_dsc_populate(const struct msm_dp_panel *msm_dp_panel,
+			      const struct drm_display_mode *mode,
+			      u32 target_bpc,
+			      struct drm_dsc_config *dsc);
+void msm_dp_panel_config_dsc(struct msm_dp_panel *msm_dp_panel, bool enable);
+void msm_dp_panel_config_dto_ack(struct msm_dp_panel *msm_dp_panel, bool ack);
+void msm_dp_panel_pps_flush(struct msm_dp_panel *msm_dp_panel);
 
 void msm_dp_panel_enable_vsc_sdp(struct msm_dp_panel *msm_dp_panel, struct dp_sdp *vsc_sdp);
 void msm_dp_panel_disable_vsc_sdp(struct msm_dp_panel *msm_dp_panel);
+void msm_dp_panel_setup_hdr_sdp(struct msm_dp_panel *msm_dp_panel,
+				const struct drm_connector_state *conn_state,
+				bool force);
+void msm_dp_panel_disable_hdr_sdp(struct msm_dp_panel *msm_dp_panel);
 
 /**
  * is_link_rate_valid() - validates the link rate

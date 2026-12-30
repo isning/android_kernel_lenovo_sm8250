@@ -9,7 +9,8 @@
 #include "dp_panel.h"
 #include "disp/msm_disp_snapshot.h"
 
-#define DP_MAX_PIXEL_CLK_KHZ	675000
+#define DP_MAX_PIXEL_CLK_KHZ		675000
+#define DP_MAX_DSC_PIXEL_CLK_KHZ	760000
 
 struct msm_dp {
 	struct drm_device *drm_dev;
@@ -34,5 +35,8 @@ void msm_dp_display_signal_audio_start(struct msm_dp *msm_dp_display);
 void msm_dp_display_signal_audio_complete(struct msm_dp *msm_dp_display);
 void msm_dp_display_set_psr(struct msm_dp *dp, bool enter);
 void msm_dp_display_debugfs_init(struct msm_dp *msm_dp_display, struct dentry *dentry, bool is_edp);
+void msm_dp_bridge_adjust_dsc_mode(struct msm_dp *dp,
+				   struct drm_display_mode *adj_mode,
+				   const struct drm_connector_state *conn_state);
 
 #endif /* _DP_DISPLAY_H_ */

@@ -505,10 +505,11 @@ static int _dpu_rm_pingpong_next_index(struct dpu_global_state *global_state,
 static int _dpu_rm_pingpong_dsc_check(int dsc_idx, int pp_idx)
 {
 	/*
-	 * DSC with even index must be used with the PINGPONG with even index
-	 * DSC with odd index must be used with the PINGPONG with odd index
+	 * On DPU < 7.0 (DSC 1.1), PP_DSC_MODE and PP_DCE_DATA_OUT_SWAP for
+	 * DSC_i live physically inside PINGPONG_i, requiring a strict 1:1
+	 * DSC_i <-> PINGPONG_i pairing.
 	 */
-	if ((dsc_idx & 0x01) != (pp_idx & 0x01))
+	if (dsc_idx != pp_idx)
 		return -ENAVAIL;
 
 	return 0;
@@ -538,7 +539,7 @@ static int _dpu_rm_dsc_alloc(struct dpu_rm *rm,
 
 		ret = _dpu_rm_pingpong_dsc_check(dsc_idx, pp_idx);
 		if (ret)
-			return -ENAVAIL;
+			continue;
 
 		global_state->dsc_to_crtc_id[dsc_idx] = crtc_id;
 		num_dsc++;

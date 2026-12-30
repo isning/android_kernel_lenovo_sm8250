@@ -268,7 +268,11 @@ static int dpu_hw_pp_dsc_enable(struct dpu_hw_pingpong *pp)
 static void dpu_hw_pp_dsc_disable(struct dpu_hw_pingpong *pp)
 {
 	struct dpu_hw_blk_reg_map *c = &pp->hw;
+	u32 data;
 
+	data = DPU_REG_READ(c, PP_DCE_DATA_OUT_SWAP);
+	data &= ~BIT(18);
+	DPU_REG_WRITE(c, PP_DCE_DATA_OUT_SWAP, data);
 	DPU_REG_WRITE(c, PP_DSC_MODE, 0);
 }
 
