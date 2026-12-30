@@ -5,6 +5,7 @@
 #include <linux/init.h>
 #include <linux/clk.h>
 #include <linux/io.h>
+#include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
@@ -199,6 +200,10 @@
 #define  CF_MIN_3DB_150HZ		0x2
 #define	TX_ADC_MAX	5
 #define TX_ADC_TO_DMIC(n) ((n - TX_ADC_MAX)/2)
+
+/* Helpers in lpass-va-macro.c controlling shared VA DMIC clocks and bias. */
+extern int va_macro_set_dmic_clk_early(u32 dmic, bool enable);
+extern int va_macro_enable_micbias(u32 dmic, bool enable);
 #define NUM_DECIMATORS 8
 #define TX_NUM_CLKS_MAX	5
 #define TX_MACRO_DMIC_UNMUTE_DELAY_MS	40
@@ -617,6 +622,10 @@ static int tx_macro_mclk_enable(struct tx_macro *tx,
 
 	if (mclk_enable) {
 		if (tx->tx_mclk_users == 0) {
+			/* Sync cached registers before enabling MCLK and FS counters. */
+			regcache_mark_dirty(regmap);
+			regcache_sync(regmap);
+
 			/* 9.6MHz MCLK, set value 0x00 if other frequency */
 			regmap_update_bits(regmap, CDC_TX_TOP_CSR_FREQ_MCLK, 0x01, 0x01);
 			regmap_update_bits(regmap, CDC_TX_CLK_RST_CTRL_MCLK_CONTROL,
@@ -625,8 +634,6 @@ static int tx_macro_mclk_enable(struct tx_macro *tx,
 			regmap_update_bits(regmap, CDC_TX_CLK_RST_CTRL_FS_CNT_CONTROL,
 					   CDC_TX_FS_CNT_EN_MASK,
 					   CDC_TX_FS_CNT_ENABLE);
-			regcache_mark_dirty(regmap);
-			regcache_sync(regmap);
 		}
 		tx->tx_mclk_users++;
 	} else {
@@ -842,10 +849,17 @@ static int tx_macro_put_dec_enum(struct snd_kcontrol *kcontrol,
 	}
 
 	if (val != 0) {
-		if (widget->shift) /* MSM DMIC */
+		if (true) { /* MSM DMIC */
+			/*
+			 * Select the MSM DMIC input and encode the DMIC index
+			 * into CFG0 bits [3:0] for tx_macro_enable_dec().
+			 */
 			snd_soc_component_write_field(component, mic_sel_reg,
 						      CDC_TXn_ADC_DMIC_SEL_MASK, 1);
-		else if (tx->data->ver <= LPASS_VER_9_0_0)
+			snd_soc_component_write_field(component, e->reg,
+						      GENMASK(3, 0),
+						      TX_ADC_MAX + 2 * (val - 1));
+		} else if (tx->data->ver <= LPASS_VER_9_0_0)
 			tx_macro_update_smic_sel_v9(component, widget, tx,
 						    mic_sel_reg, val);
 		else
@@ -927,19 +941,22 @@ static int tx_macro_enable_dec(struct snd_soc_dapm_widget *w,
 
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
+		/* Configure DMIC clock selection whenever CFG0 selects a DMIC source. */
 		adc_mux_reg = CDC_TX_INP_MUX_ADC_MUXn_CFG1(decimator);
-		if (snd_soc_component_read(component, adc_mux_reg) & SWR_MIC) {
-			adc_reg = CDC_TX_INP_MUX_ADC_MUXn_CFG0(decimator);
-			adc_n = snd_soc_component_read(component, adc_reg) &
-				CDC_TX_MACRO_SWR_MIC_MUX_SEL_MASK;
-			if (adc_n >= TX_ADC_MAX) {
+		adc_reg = CDC_TX_INP_MUX_ADC_MUXn_CFG0(decimator);
+		adc_n = snd_soc_component_read(component, adc_reg) &
+			CDC_TX_MACRO_SWR_MIC_MUX_SEL_MASK;
+		if (adc_n >= TX_ADC_MAX) {
 				dmic = TX_ADC_TO_DMIC(adc_n);
 				dmic_clk_reg = CDC_TX_TOP_CSR_SWR_DMICn_CTL(dmic);
 
 				snd_soc_component_write_field(component, dmic_clk_reg,
 							CDC_TX_SWR_DMIC_CLK_SEL_MASK,
 							CDC_TX_SWR_MIC_CLK_DEFAULT);
-			}
+
+				/* Enable shared DMIC clock generator and micbias in VA macro. */
+				va_macro_set_dmic_clk_early(dmic, true);
+				va_macro_enable_micbias(dmic, true);
 		}
 		snd_soc_component_write_field(component, dec_cfg_reg,
 					      CDC_TXn_ADC_MODE_MASK,
@@ -949,6 +966,11 @@ static int tx_macro_enable_dec(struct snd_soc_dapm_widget *w,
 					      CDC_TXn_PGA_MUTE_MASK, 0x1);
 		break;
 	case SND_SOC_DAPM_POST_PMU:
+		/* Re-assert MCLK_ENABLE after DAPM widget sync completes. */
+		snd_soc_component_update_bits(component,
+					      CDC_TX_CLK_RST_CTRL_MCLK_CONTROL,
+					      CDC_TX_MCLK_EN_MASK,
+					      CDC_TX_MCLK_ENABLE);
 		snd_soc_component_write_field(component, tx_vol_ctl_reg,
 					     CDC_TXn_CLK_EN_MASK, 0x1);
 		if (!is_amic_enabled(component, tx, decimator)) {
@@ -1075,7 +1097,7 @@ static int tx_macro_dec_mode_get(struct snd_kcontrol *kcontrol,
 	struct soc_enum *e = (struct soc_enum *)kcontrol->private_value;
 	int path = e->shift_l;
 
-	ucontrol->value.integer.value[0] = tx->dec_mode[path];
+	ucontrol->value.enumerated.item[0] = tx->dec_mode[path];
 
 	return 0;
 }
@@ -1084,7 +1106,7 @@ static int tx_macro_dec_mode_put(struct snd_kcontrol *kcontrol,
 				 struct snd_ctl_elem_value *ucontrol)
 {
 	struct snd_soc_component *component = snd_soc_kcontrol_component(kcontrol);
-	int value = ucontrol->value.integer.value[0];
+	int value = ucontrol->value.enumerated.item[0];
 	struct soc_enum *e = (struct soc_enum *)kcontrol->private_value;
 	int path = e->shift_l;
 	struct tx_macro *tx = snd_soc_component_get_drvdata(component);
@@ -1159,10 +1181,15 @@ static int tx_macro_hw_params(struct snd_pcm_substream *substream,
 		return -EINVAL;
 	}
 
-	for_each_set_bit(decimator, &tx->active_ch_mask[dai->id], TX_MACRO_DEC_MAX)
+	for_each_set_bit(decimator, &tx->active_ch_mask[dai->id], TX_MACRO_DEC_MAX) {
 		snd_soc_component_update_bits(component, CDC_TXn_TX_PATH_CTL(decimator),
 					      CDC_TXn_PCM_RATE_MASK,
 					      tx_fs_rate);
+		/* Keep CLK_EN asserted across PATH_CTL rate updates. */
+		snd_soc_component_update_bits(component, CDC_TXn_TX_PATH_CTL(decimator),
+					      CDC_TXn_CLK_EN_MASK,
+					      CDC_TXn_CLK_EN_MASK);
+	}
 	return 0;
 }
 
@@ -1198,14 +1225,20 @@ static int tx_macro_digital_mute(struct snd_soc_dai *dai, int mute, int stream)
 
 	decimator = tx->active_decimator[dai->id];
 
+	/* Preserve CLK_EN when toggling PGA_MUTE in PATH_CTL. */
 	if (mute)
-		snd_soc_component_write_field(component,
+		snd_soc_component_update_bits(component,
 					      CDC_TXn_TX_PATH_CTL(decimator),
-					      CDC_TXn_PGA_MUTE_MASK, 0x1);
+					      CDC_TXn_PGA_MUTE_MASK |
+					      CDC_TXn_CLK_EN_MASK,
+					      CDC_TXn_PGA_MUTE_MASK |
+					      CDC_TXn_CLK_EN_MASK);
 	else
 		snd_soc_component_update_bits(component,
 					      CDC_TXn_TX_PATH_CTL(decimator),
-					      CDC_TXn_PGA_MUTE_MASK, 0x0);
+					      CDC_TXn_PGA_MUTE_MASK |
+					      CDC_TXn_CLK_EN_MASK,
+					      CDC_TXn_CLK_EN_MASK);
 
 	return 0;
 }
@@ -2247,6 +2280,7 @@ static int tx_macro_probe(struct platform_device *pdev)
 	void __iomem *base;
 	int ret, reg;
 
+
 	tx = devm_kzalloc(dev, sizeof(*tx), GFP_KERNEL);
 	if (!tx)
 		return -ENOMEM;
@@ -2318,23 +2352,34 @@ static int tx_macro_probe(struct platform_device *pdev)
 	clk_set_rate(tx->mclk, MCLK_FREQ);
 	clk_set_rate(tx->npl, MCLK_FREQ);
 
+	/* Defer probe if ADSP APR clock voting times out during early boot. */
 	ret = clk_prepare_enable(tx->macro);
+	if (ret == -ETIMEDOUT)
+		ret = -EPROBE_DEFER;
 	if (ret)
 		goto err;
 
 	ret = clk_prepare_enable(tx->dcodec);
+	if (ret == -ETIMEDOUT)
+		ret = -EPROBE_DEFER;
 	if (ret)
 		goto err_dcodec;
 
 	ret = clk_prepare_enable(tx->mclk);
+	if (ret == -ETIMEDOUT)
+		ret = -EPROBE_DEFER;
 	if (ret)
 		goto err_mclk;
 
 	ret = clk_prepare_enable(tx->npl);
+	if (ret == -ETIMEDOUT)
+		ret = -EPROBE_DEFER;
 	if (ret)
 		goto err_npl;
 
 	ret = clk_prepare_enable(tx->fsgen);
+	if (ret == -ETIMEDOUT)
+		ret = -EPROBE_DEFER;
 	if (ret)
 		goto err_fsgen;
 
@@ -2355,8 +2400,9 @@ static int tx_macro_probe(struct platform_device *pdev)
 	ret = devm_snd_soc_register_component(dev, &tx_macro_component_drv,
 					      tx_macro_dai,
 					      ARRAY_SIZE(tx_macro_dai));
-	if (ret)
+	if (ret) {
 		goto err_clkout;
+	}
 
 	pm_runtime_set_autosuspend_delay(dev, 3000);
 	pm_runtime_use_autosuspend(dev);

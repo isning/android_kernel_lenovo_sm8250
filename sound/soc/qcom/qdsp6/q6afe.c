@@ -377,6 +377,7 @@ struct q6afe {
 	struct q6core_svc_api_info ainfo;
 	struct mutex lock;
 	struct aprv2_ibasic_rsp_result_t result;
+	uint32_t vote_result;
 	wait_queue_head_t wait;
 	struct list_head port_list;
 	spinlock_t port_list_lock;
@@ -966,13 +967,14 @@ static int q6afe_callback(struct apr_device *adev, struct apr_resp_pkt *data)
 	struct aprv2_ibasic_rsp_result_t *res;
 	struct apr_hdr *hdr = &data->hdr;
 	struct q6afe_port *port;
+	uint32_t *vote_res;
 
 	if (!data->payload_size)
 		return 0;
 
-	res = data->payload;
 	switch (hdr->opcode) {
 	case APR_BASIC_RSP_RESULT: {
+		res = data->payload;
 		if (res->status) {
 			dev_err(afe->dev, "cmd = 0x%x returned error = 0x%x\n",
 				res->opcode, res->status);
@@ -982,6 +984,7 @@ static int q6afe_callback(struct apr_device *adev, struct apr_resp_pkt *data)
 		case AFE_PORT_CMD_DEVICE_STOP:
 		case AFE_PORT_CMD_DEVICE_START:
 		case AFE_SVC_CMD_SET_PARAM:
+		case 0x000100FA: /* AFE_PORT_CMD_SET_PARAM_V3 (vendor) */
 			port = q6afe_find_port(afe, hdr->token);
 			if (port) {
 				port->result = *res;
@@ -999,8 +1002,10 @@ static int q6afe_callback(struct apr_device *adev, struct apr_resp_pkt *data)
 	}
 		break;
 	case AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST:
+		vote_res = data->payload;
 		afe->result.opcode = hdr->opcode;
-		afe->result.status = res->status;
+		afe->result.status = 0;
+		afe->vote_result = *vote_res;
 		wake_up(&afe->wait);
 		break;
 	default:
@@ -1657,8 +1662,13 @@ void q6afe_cdc_dma_port_prepare(struct q6afe_port *port,
 	dma_cfg->bit_width = cfg->bit_width;
 	dma_cfg->data_format = cfg->data_format;
 	dma_cfg->num_channels = cfg->num_channels;
-	if (!cfg->active_channels_mask)
-		dma_cfg->active_channels_mask = (1 << cfg->num_channels) - 1;
+	/* Propagate an explicit active_channels_mask when provided, else default. */
+	dma_cfg->active_channels_mask = cfg->active_channels_mask ?
+		cfg->active_channels_mask : (1 << cfg->num_channels) - 1;
+
+	pr_debug("q6afe: dma_cfg rate=%u width=%u fmt=%u ch=%u mask=%#x\n",
+		dma_cfg->sample_rate, dma_cfg->bit_width, dma_cfg->data_format,
+		dma_cfg->num_channels, dma_cfg->active_channels_mask);
 }
 EXPORT_SYMBOL_GPL(q6afe_cdc_dma_port_prepare);
 /**
@@ -1674,13 +1684,65 @@ int q6afe_port_start(struct q6afe_port *port)
 	struct q6afe *afe = port->afe;
 	int port_id = port->id;
 	int ret, param_id = port->cfg_type;
+
 	struct apr_pkt *pkt;
 	int pkt_size;
 	void *p;
 
-	ret  = q6afe_port_set_param_v2(port, &port->port_cfg, param_id,
-				       AFE_MODULE_AUDIO_DEV_INTERFACE,
-				       sizeof(port->port_cfg));
+	if (param_id == AFE_PARAM_ID_CODEC_DMA_CONFIG) {
+		/*
+		 * SM8250 ADSP firmware requires AFE_PARAM_ID_PORT_TOPOLOGY_ID
+		 * (0x1025A), AFE_PARAM_ID_HW_DELAY (0x10243), and a full
+		 * 144-byte payload block for AFE_PARAM_ID_CODEC_DMA_CONFIG.
+		 */
+		u8 cfg_buf[144] = { 0 };
+		struct {
+			u32 topology_id;
+			u32 reserved;
+		} __packed topo = { 0x00010312, 0 };
+
+		/* Program default COPP port topology ID before port config. */
+		ret = q6afe_port_set_param_v2(port, &topo, 0x0001025A,
+					      AFE_MODULE_AUDIO_DEV_INTERFACE,
+					      sizeof(topo));
+		if (ret)
+			dev_warn(afe->dev,
+				 "q6afe: port 0x%x topology_id=0x%x rc=%d\n",
+				 port_id, topo.topology_id, ret);
+		else
+			pr_debug("q6afe: port 0x%x topology_id=0x%x rc=%d\n",
+				 port_id, topo.topology_id, ret);
+
+		/* Program zero initial AFE hardware delay (0x10243). */
+		{
+			struct {
+				u32 delay_usec;
+				u32 reserved;
+			} __packed hw_delay = { 0, 0 };
+
+			ret = q6afe_port_set_param_v2(port, &hw_delay,
+						      0x00010243,
+						      AFE_MODULE_AUDIO_DEV_INTERFACE,
+						      sizeof(hw_delay));
+			if (ret)
+				dev_warn(afe->dev,
+					 "q6afe: port 0x%x hw_delay rc=%d\n",
+					 port_id, ret);
+			else
+				pr_debug("q6afe: port 0x%x hw_delay rc=%d\n",
+					 port_id, ret);
+		}
+
+		memcpy(cfg_buf, &port->port_cfg.dma_cfg,
+		       sizeof(port->port_cfg.dma_cfg));
+		ret = q6afe_port_set_param_v2(port, cfg_buf, param_id,
+					      AFE_MODULE_AUDIO_DEV_INTERFACE,
+					      sizeof(cfg_buf));
+	} else {
+		ret = q6afe_port_set_param_v2(port, &port->port_cfg, param_id,
+					      AFE_MODULE_AUDIO_DEV_INTERFACE,
+					      sizeof(port->port_cfg));
+	}
 	if (ret) {
 		dev_err(afe->dev, "AFE enable for port 0x%x failed %d\n",
 			port_id, ret);
@@ -1721,6 +1783,9 @@ int q6afe_port_start(struct q6afe_port *port)
 	if (ret)
 		dev_err(afe->dev, "AFE enable for port 0x%x failed %d\n",
 			port_id, ret);
+	else
+		pr_debug("q6afe: port 0x%x START ok (cfg_type=%#x)\n",
+			port_id, param_id);
 
 	kfree(pkt);
 	return ret;
@@ -1910,6 +1975,8 @@ int q6afe_vote_lpass_core_hw(struct device *dev, uint32_t hw_block_id,
 			       AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST);
 	if (ret)
 		dev_err(afe->dev, "AFE failed to vote (%d)\n", hw_block_id);
+	else
+		*client_handle = afe->vote_result;
 
 
 	kfree(pkt);

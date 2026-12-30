@@ -16,6 +16,16 @@
 #include <sound/core.h>
 #include <sound/cs35l41.h>
 
+#ifndef CS35L41_AMP_OUT_MUTE_MASK
+#define CS35L41_AMP_OUT_MUTE_MASK	0x00000010
+#endif
+#ifndef CS35L41_IRQ1_MASK1_PUP_UNMASK
+#define CS35L41_IRQ1_MASK1_PUP_UNMASK	0x00001000
+#endif
+#ifndef CS35L41_BST_VCTL_MASK
+#define CS35L41_BST_VCTL_MASK		0x000000ff
+#endif
+
 #include "wm_adsp.h"
 
 #define CS35L41_RX_FORMATS (SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE)
@@ -33,6 +43,9 @@ struct cs35l41_private {
 	int irq;
 	/* GPIO for /RST */
 	struct gpio_desc *reset_gpio;
+	bool hibernated;
+	bool amp_enabled;
+	int bst_vctl_mv;
 };
 
 int cs35l41_probe(struct cs35l41_private *cs35l41, const struct cs35l41_hw_cfg *hw_cfg);

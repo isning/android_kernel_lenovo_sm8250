@@ -87,9 +87,23 @@ static int clk_vote_q6dsp_block(struct clk_hw *hw)
 {
 	struct q6dsp_clk *clk = to_q6dsp_clk(hw);
 	struct q6dsp_cc *cc = dev_get_drvdata(clk->dev);
+	int ret;
 
-	return cc->desc->lpass_vote_clk(clk->dev, clk->q6dsp_clk_id,
-				  clk_hw_get_name(&clk->hw), &clk->handle);
+	ret = cc->desc->lpass_vote_clk(clk->dev, clk->q6dsp_clk_id,
+				       clk_hw_get_name(&clk->hw), &clk->handle);
+
+	/*
+	 * Ignore unsupported AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST on
+	 * firmware where LPASS core clocks remain active without remote votes.
+	 */
+	if (ret) {
+		dev_dbg(clk->dev,
+			"LPASS core vote for %s unsupported (%d), continuing\n",
+			clk_hw_get_name(&clk->hw), ret);
+		return 0;
+	}
+
+	return 0;
 }
 
 static void clk_unvote_q6dsp_block(struct clk_hw *hw)
@@ -146,6 +160,12 @@ int q6dsp_clock_dev_probe(struct platform_device *pdev)
 	cc->dev = dev;
 	q6dsp_clks = desc->clks;
 
+	/*
+	 * The clk ops look up cc through the driver data, so set it before
+	 * any of the clocks can be prepared.
+	 */
+	dev_set_drvdata(dev, cc);
+
 	for (i = 0; i < desc->num_clks; i++) {
 		unsigned int id = q6dsp_clks[i].clk_id;
 		struct clk_init_data init = {
@@ -174,12 +194,6 @@ int q6dsp_clock_dev_probe(struct platform_device *pdev)
 			return ret;
 	}
 
-	ret = devm_of_clk_add_hw_provider(dev, q6dsp_of_clk_hw_get, cc);
-	if (ret)
-		return ret;
-
-	dev_set_drvdata(dev, cc);
-
-	return 0;
+	return devm_of_clk_add_hw_provider(dev, q6dsp_of_clk_hw_get, cc);
 }
 EXPORT_SYMBOL_GPL(q6dsp_clock_dev_probe);

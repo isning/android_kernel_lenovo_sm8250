@@ -18,6 +18,11 @@
 
 #include "lpass-macro-common.h"
 
+/* Optional register inspection must not add MMIO reads to normal capture. */
+static bool register_debug;
+module_param(register_debug, bool, 0600);
+MODULE_PARM_DESC(register_debug, "Inspect DMIC registers (disabled by default)");
+
 /* VA macro registers */
 #define CDC_VA_CLK_RST_CTRL_MCLK_CONTROL	(0x0000)
 #define CDC_VA_MCLK_CONTROL_EN			BIT(0)
@@ -37,6 +42,9 @@
 #define CDC_VA_TOP_CSR_DMIC3_CTL		(0x0090)
 #define CDC_VA_DMIC_EN_MASK			BIT(0)
 #define CDC_VA_DMIC_ENABLE			BIT(0)
+/* Secondary DMIC clock pad output enable bit in CDC_VA_TOP_CSR_DMICn_CTL. */
+#define CDC_VA_DMIC_EN2_MASK			BIT(7)
+#define CDC_VA_DMIC_EN2_ENABLE			BIT(7)
 #define CDC_VA_DMIC_CLK_SEL_MASK		GENMASK(3, 1)
 #define CDC_VA_DMIC_CLK_SEL_SHFT		1
 #define CDC_VA_DMIC_CLK_SEL_DIV0		0x0
@@ -205,12 +213,19 @@ struct va_macro {
 	int dec_mode[VA_MACRO_NUM_DECIMATORS];
 	struct regmap *regmap;
 	struct clk *mclk;
+	/* Optional LPASS_CLK_ID_VA_CORE_2X_MCLK feeding DMIC clock dividers */
+	struct clk *mclk2x;
 	struct clk *npl;
 	struct clk *macro;
 	struct clk *dcodec;
 	struct clk *fsgen;
 	struct clk_hw hw;
 	struct lpass_macro *pds;
+	/* Optional microphone bias regulator and DT voltage/current parameters */
+	struct regulator *micb_reg;
+	unsigned int micb_voltage;
+	unsigned int micb_current;
+	bool micb_enabled;
 
 	s32 dmic_0_1_clk_cnt;
 	s32 dmic_2_3_clk_cnt;
@@ -713,16 +728,194 @@ static int va_dmic_clk_enable(struct snd_soc_component *component,
 	return 0;
 }
 
+/* Shared VA macro state for cross-macro DMIC clock and micbias control. */
+static struct snd_soc_component *va_macro_component;
+static struct device *va_macro_dev;
+
+struct snd_soc_component *va_macro_get_component(void);
+int va_macro_enable_micbias(u32 dmic, bool enable);
+int va_macro_set_dmic_clk_early(u32 dmic, bool enable);
+struct snd_soc_component *va_macro_get_component(void)
+{
+	/*
+	 * The TX macro's DAPM events can run before our ASoC component probe
+	 * (both macros are part of the same card). Fall back to looking the
+	 * component up from the platform device we saved during probe.
+	 */
+	if (!va_macro_component && va_macro_dev)
+		va_macro_component =
+			snd_soc_lookup_component_nolocked(va_macro_dev,
+							  "va_macro");
+
+	return va_macro_component;
+}
+EXPORT_SYMBOL_GPL(va_macro_get_component);
+
+
+/* Configure and toggle the optional VA microphone bias supply. */
+int va_macro_enable_micbias(u32 dmic, bool enable)
+{
+	struct va_macro *va = va_macro_dev ? dev_get_drvdata(va_macro_dev) : NULL;
+	int ret;
+
+	if (!va || !va->micb_reg)
+		return -ENODEV;
+
+	if (enable) {
+		if (va->micb_enabled)
+			return 0;
+
+		if (va->micb_voltage) {
+			ret = regulator_set_voltage(va->micb_reg,
+						    va->micb_voltage,
+						    va->micb_voltage);
+			if (ret)
+				dev_err(va->dev,
+					"va_macro: micb set voltage %u failed %d\n",
+					va->micb_voltage, ret);
+		}
+		if (va->micb_current) {
+			ret = regulator_set_current_limit(va->micb_reg,
+							  va->micb_current,
+							  va->micb_current);
+			if (ret)
+				dev_err(va->dev,
+					"va_macro: micb set current %u failed %d\n",
+					va->micb_current, ret);
+		}
+		ret = regulator_enable(va->micb_reg);
+		if (ret) {
+			dev_err(va->dev, "va_macro: micb enable failed %d\n", ret);
+			return ret;
+		}
+		va->micb_enabled = true;
+		dev_dbg(va->dev, "va_macro: micbias on (%u uV, %u uA)\n",
+			 va->micb_voltage, va->micb_current);
+	} else {
+		if (!va->micb_enabled)
+			return 0;
+		ret = regulator_disable(va->micb_reg);
+		if (ret)
+			dev_err(va->dev, "va_macro: micb disable failed %d\n", ret);
+		va->micb_enabled = false;
+		dev_dbg(va->dev, "va_macro: micbias off\n");
+	}
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(va_macro_enable_micbias);
+
+/* Enable VA DMIC clock generators directly via the platform regmap. */
+int va_macro_set_dmic_clk_early(u32 dmic, bool enable)
+{
+	struct va_macro *va = va_macro_dev ? dev_get_drvdata(va_macro_dev) : NULL;
+	u16 dmic_clk_reg;
+	int ret;
+
+	if (!va || !va->regmap)
+		return -ENODEV;
+
+	/* DMIC0/1 -> 0x84, DMIC2/3 -> 0x88, DMIC4/5 -> 0x8c, ... */
+	dmic_clk_reg = CDC_VA_TOP_CSR_DMIC0_CTL + (dmic / 2) * 4;
+
+	if (enable) {
+		/* Enable VA_CORE_MCLK explicitly when SoundWire master DAPM is unused. */
+		ret = clk_prepare_enable(va->mclk);
+		if (ret) {
+			dev_err(va->dev, "mclk enable failed %d\n", ret);
+			return ret;
+		}
+		ret = clk_set_rate(va->mclk, 2 * VA_MACRO_MCLK_FREQ);
+		if (ret)
+			dev_warn(va->dev, "mclk set_rate failed %d\n", ret);
+
+		/* Enable 2x core MCLK required by the DMIC clock dividers. */
+		if (va->mclk2x) {
+			ret = clk_set_rate(va->mclk2x, 2 * VA_MACRO_MCLK_FREQ);
+			if (ret)
+				dev_warn(va->dev,
+					 "mclk2x set_rate failed %d\n", ret);
+			ret = clk_prepare_enable(va->mclk2x);
+			if (ret)
+				dev_err(va->dev,
+					"mclk2x enable failed %d\n", ret);
+			else
+				dev_dbg(va->dev,
+					 "va_macro: mclk2x enabled at %lu Hz\n",
+					 clk_get_rate(va->mclk2x));
+		}
+
+		va_macro_mclk_enable(va, true);
+
+		/*
+		 * Program DMIC reset release, global/per-pair enables, and FS
+		 * resource request after va_macro_mclk_enable()'s regcache sync.
+		 */
+		regmap_update_bits(va->regmap, CDC_VA_TOP_CSR_DMIC_CFG,
+				   CDC_VA_RESET_ALL_DMICS_MASK,
+				   CDC_VA_RESET_ALL_DMICS_DISABLE);
+		/* Enable global DMIC clock output in TOP_CFG0. */
+		regmap_update_bits(va->regmap, CDC_VA_TOP_CSR_TOP_CFG0,
+				   CDC_VA_DMIC_EN_MASK, CDC_VA_DMIC_ENABLE);
+		regmap_update_bits(va->regmap, dmic_clk_reg,
+				   CDC_VA_DMIC_CLK_SEL_MASK,
+				   va->dmic_clk_div << CDC_VA_DMIC_CLK_SEL_SHFT);
+		regmap_update_bits(va->regmap, dmic_clk_reg,
+				   CDC_VA_DMIC_EN_MASK,
+				   CDC_VA_DMIC_ENABLE);
+		/* Assert secondary DMIC pad enable (BIT(7)). */
+		regmap_update_bits(va->regmap, dmic_clk_reg,
+				   CDC_VA_DMIC_EN2_MASK,
+				   CDC_VA_DMIC_EN2_ENABLE);
+
+		/* make sure the clock resource bits survive any cache sync */
+		va_clk_rsc_fs_gen_request(va, true);
+		if (READ_ONCE(register_debug)) {
+			unsigned int v080 = 0, v084 = 0, v094 = 0;
+
+			regmap_read(va->regmap, CDC_VA_TOP_CSR_TOP_CFG0, &v080);
+			regmap_read(va->regmap, dmic_clk_reg, &v084);
+			regmap_read(va->regmap, CDC_VA_TOP_CSR_DMIC_CFG, &v094);
+			dev_info(va->dev,
+				 "va_macro: dmic%d reg=%#x top_cfg0=%#x dmic_ctl=%#x dmic_cfg=%#x div=%u\n",
+				 dmic, dmic_clk_reg, v080, v084, v094,
+				 va->dmic_clk_div);
+		}
+	} else {
+		regmap_update_bits(va->regmap, dmic_clk_reg,
+				   CDC_VA_DMIC_EN_MASK, 0);
+	}
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(va_macro_set_dmic_clk_early);
+
 static int va_macro_enable_dmic(struct snd_soc_dapm_widget *w,
 				struct snd_kcontrol *kcontrol, int event)
 {
 	struct snd_soc_component *comp = snd_soc_dapm_to_component(w->dapm);
 	unsigned int dmic = w->shift;
 
+	pr_debug("va_macro: enable_dmic dmic=%u event=%d\n", dmic, event);
+
 	switch (event) {
-	case SND_SOC_DAPM_PRE_PMU:
-		va_dmic_clk_enable(comp, dmic, true);
+	case SND_SOC_DAPM_PRE_PMU: {
+		int __rc = va_dmic_clk_enable(comp, dmic, true);
+
+		if (__rc)
+			dev_warn(comp->dev, "va_macro: clk_enable failed %d\n", __rc);
+		if (READ_ONCE(register_debug)) {
+			unsigned int __ctl, __cfg;
+
+			__cfg = snd_soc_component_read(comp, CDC_VA_TOP_CSR_DMIC_CFG);
+			__ctl = snd_soc_component_read(comp,
+				CDC_VA_TOP_CSR_DMIC0_CTL + (dmic / 2) * 4);
+			pr_debug("va_macro: clk_enable rc=%d DMIC_CFG=%#x CTL(0x%x)=%#x\n",
+				__rc, __cfg, CDC_VA_TOP_CSR_DMIC0_CTL + (dmic / 2) * 4,
+				__ctl);
+		}
 		break;
+	}
 	case SND_SOC_DAPM_POST_PMD:
 		va_dmic_clk_enable(comp, dmic, false);
 		break;
@@ -1323,6 +1516,9 @@ static int va_macro_component_probe(struct snd_soc_component *component)
 
 	snd_soc_component_init_regmap(component, va->regmap);
 
+	/* Save component pointer for cross-macro DMIC clock helpers. */
+	va_macro_component = component;
+
 	return 0;
 }
 
@@ -1524,6 +1720,16 @@ static int va_macro_probe(struct platform_device *pdev)
 	if (IS_ERR(va->mclk))
 		return dev_err_probe(dev, PTR_ERR(va->mclk), "unable to get mclk clock\n");
 
+	/* Optional 2x core MCLK for DMIC clock dividers */
+	va->mclk2x = devm_clk_get_optional(dev, "mclk2x");
+	if (IS_ERR(va->mclk2x)) {
+		dev_dbg(dev, "no mclk2x clock (%ld)\n",
+			 PTR_ERR(va->mclk2x));
+		va->mclk2x = NULL;
+	} else if (va->mclk2x) {
+		dev_dbg(dev, "va_macro: got mclk2x clock\n");
+	}
+
 	va->pds = lpass_macro_pds_init(dev);
 	if (IS_ERR(va->pds))
 		return PTR_ERR(va->pds);
@@ -1541,6 +1747,30 @@ static int va_macro_probe(struct platform_device *pdev)
 		}
 	}
 
+	/* Optional dedicated microphone bias supply */
+	va->micb_reg = devm_regulator_get_optional(dev, "va-vdd-micb");
+	if (IS_ERR(va->micb_reg)) {
+		if (PTR_ERR(va->micb_reg) == -ENODEV) {
+			va->micb_reg = NULL;
+		} else {
+			dev_dbg(dev, "no va-vdd-micb supply (%ld)\n",
+				 PTR_ERR(va->micb_reg));
+			va->micb_reg = NULL;
+		}
+	}
+	if (va->micb_reg) {
+		if (!of_property_read_u32(dev->of_node,
+					  "qcom,va-vdd-micb-voltage",
+					  &va->micb_voltage))
+			dev_dbg(dev, "va_macro: micb voltage %u uV\n",
+				 va->micb_voltage);
+		if (!of_property_read_u32(dev->of_node,
+					  "qcom,va-vdd-micb-current",
+					  &va->micb_current))
+			dev_dbg(dev, "va_macro: micb current %u uA\n",
+				 va->micb_current);
+	}
+
 	base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(base)) {
 		ret = PTR_ERR(base);
@@ -1554,6 +1784,9 @@ static int va_macro_probe(struct platform_device *pdev)
 	}
 
 	dev_set_drvdata(dev, va);
+
+	/* Save device pointer for early DMIC clock control */
+	va_macro_dev = dev;
 
 	data = of_device_get_match_data(dev);
 	va->has_swr_master = data->has_swr_master;
@@ -1572,20 +1805,29 @@ static int va_macro_probe(struct platform_device *pdev)
 		clk_set_rate(va->npl, 2 * VA_MACRO_MCLK_FREQ);
 	}
 
+	/* Defer probe if ADSP APR clock voting times out during early boot. */
 	ret = clk_prepare_enable(va->macro);
+	if (ret == -ETIMEDOUT)
+		ret = -EPROBE_DEFER;
 	if (ret)
 		goto err;
 
 	ret = clk_prepare_enable(va->dcodec);
+	if (ret == -ETIMEDOUT)
+		ret = -EPROBE_DEFER;
 	if (ret)
 		goto err_dcodec;
 
 	ret = clk_prepare_enable(va->mclk);
+	if (ret == -ETIMEDOUT)
+		ret = -EPROBE_DEFER;
 	if (ret)
 		goto err_mclk;
 
 	if (va->has_npl_clk) {
 		ret = clk_prepare_enable(va->npl);
+		if (ret == -ETIMEDOUT)
+			return -EPROBE_DEFER;
 		if (ret)
 			goto err_npl;
 	}

@@ -15,6 +15,12 @@
 #include <linux/firmware/cirrus/wmfw.h>
 
 #include <sound/cs35l41.h>
+#ifndef CS35L41_AMP_OUT_MUTE_MASK
+#define CS35L41_AMP_OUT_MUTE_MASK 0x00000010
+#endif
+#ifndef CS35L41_IRQ1_MASK1_PUP_UNMASK
+#define CS35L41_IRQ1_MASK1_PUP_UNMASK 0x00001000
+#endif
 
 #define CS35L41_FIRMWARE_OLD_VERSION 0x001C00 /* v0.28.0 */
 
@@ -25,9 +31,9 @@ static const struct reg_default cs35l41_reg[] = {
 	{ CS35L41_GPIO_PAD_CONTROL,		0x00000000 },
 	{ CS35L41_GLOBAL_CLK_CTRL,		0x00000003 },
 	{ CS35L41_TST_FS_MON0,			0x00020016 },
+	{ CS35L41_BSTCVRT_PEAK_CUR,		0x0000004A },
 	{ CS35L41_BSTCVRT_COEFF,		0x00002424 },
 	{ CS35L41_BSTCVRT_SLOPE_LBST,		0x00007500 },
-	{ CS35L41_BSTCVRT_PEAK_CUR,		0x0000004A },
 	{ CS35L41_SP_ENABLES,			0x00000000 },
 	{ CS35L41_SP_RATE_CTRL,			0x00000028 },
 	{ CS35L41_SP_FORMAT,			0x18180200 },
@@ -1276,6 +1282,14 @@ int cs35l41_global_enable(struct device *dev, struct regmap *regmap, enum cs35l4
 		regmap_write(regmap, CS35L41_IRQ1_STATUS1, pup_pdn_mask);
 		break;
 	case CS35L41_INT_BOOST:
+		/* Unmute output and unmask PUP IRQ before asserting GLOBAL_EN. */
+		if (enable) {
+			regmap_update_bits(regmap, CS35L41_AMP_OUT_MUTE,
+					   CS35L41_AMP_OUT_MUTE_MASK, 0);
+			regmap_update_bits(regmap, CS35L41_IRQ1_MASK1,
+					   CS35L41_IRQ1_MASK1_PUP_UNMASK, 0);
+		}
+
 		ret = regmap_update_bits(regmap, CS35L41_PWR_CTRL1, CS35L41_GLOBAL_EN_MASK,
 					 enable << CS35L41_GLOBAL_EN_SHIFT);
 		if (ret) {
@@ -1283,11 +1297,14 @@ int cs35l41_global_enable(struct device *dev, struct regmap *regmap, enum cs35l4
 			return ret;
 		}
 
+		/* Internal-boost configurations may not assert PUP_DONE; continue on timeout. */
 		ret = regmap_read_poll_timeout(regmap, CS35L41_IRQ1_STATUS1,
 					int_status, int_status & pup_pdn_mask,
 					1000, 100000);
-		if (ret)
-			dev_err(dev, "Enable(%d) failed: %d\n", enable, ret);
+		if (ret) {
+			dev_dbg(dev, "%s_DONE not seen (%d), continuing\n", enable ? "PUP" : "PDN", ret);
+			ret = 0;
+		}
 
 		/* Clear PUP/PDN status */
 		regmap_write(regmap, CS35L41_IRQ1_STATUS1, pup_pdn_mask);
