@@ -275,7 +275,7 @@ static struct gdsc mvs0c_gdsc = {
 	.pd = {
 		.name = "mvs0c_gdsc",
 	},
-	.flags = 0,
+	.flags = RETAIN_FF_ENABLE,
 	.pwrsts = PWRSTS_OFF_ON,
 };
 
@@ -284,7 +284,7 @@ static struct gdsc mvs1c_gdsc = {
 	.pd = {
 		.name = "mvs1c_gdsc",
 	},
-	.flags = 0,
+	.flags = RETAIN_FF_ENABLE,
 	.pwrsts = PWRSTS_OFF_ON,
 };
 
@@ -293,7 +293,8 @@ static struct gdsc mvs0_gdsc = {
 	.pd = {
 		.name = "mvs0_gdsc",
 	},
-	.flags = HW_CTRL_TRIGGER,
+	.parent = &mvs0c_gdsc.pd,
+	.flags = HW_CTRL_TRIGGER | RETAIN_FF_ENABLE,
 	.pwrsts = PWRSTS_OFF_ON,
 };
 
@@ -302,7 +303,8 @@ static struct gdsc mvs1_gdsc = {
 	.pd = {
 		.name = "mvs1_gdsc",
 	},
-	.flags = HW_CTRL_TRIGGER,
+	.parent = &mvs1c_gdsc.pd,
+	.flags = HW_CTRL_TRIGGER | RETAIN_FF_ENABLE,
 	.pwrsts = PWRSTS_OFF_ON,
 };
 
