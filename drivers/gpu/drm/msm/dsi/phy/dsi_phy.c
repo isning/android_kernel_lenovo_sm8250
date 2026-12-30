@@ -770,6 +770,9 @@ int msm_dsi_phy_enable(struct msm_dsi_phy *phy,
 	 * which will confuse clock driver and result in wrong output rate of
 	 * link clocks. Restore PLL status if its PLL is being used as clock
 	 * source.
+	 *
+	 * Also restore state on the bonded slave PHY so both links program
+	 * matching CLK_CFG0 post-dividers after dsi_pll_7nm_vco_prepare().
 	 */
 	if (phy->usecase != MSM_DSI_PHY_SLAVE) {
 		ret = msm_dsi_phy_pll_restore_state(phy);

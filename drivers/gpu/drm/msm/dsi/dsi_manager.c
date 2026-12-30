@@ -184,6 +184,8 @@ static void dsi_mgr_phy_disable(int id)
 	 * In bonded dsi configuration, the phy should be disabled for the
 	 * first controller only when the second controller is disabled.
 	 */
+	if (!msm_dsi->phy_enabled)
+		return;
 	msm_dsi->phy_enabled = false;
 	if (IS_BONDED_DSI() && mdsi && sdsi) {
 		if (!mdsi->phy_enabled && !sdsi->phy_enabled) {

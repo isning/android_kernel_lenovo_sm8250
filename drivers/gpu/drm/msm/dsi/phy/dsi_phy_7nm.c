@@ -501,6 +501,41 @@ static int dsi_pll_7nm_vco_prepare(struct clk_hw *hw)
 	writel(BIT(0), pll_7nm->phy->base + REG_DSI_7nm_PHY_CMN_PLL_CNTRL);
 
 	/*
+	 * Mirror the master's post-dividers onto the bonded slave.
+	 *
+	 * CLK_CFG0 holds bit_clk_div (bits 0-3) and pix_clk_div (bits 4-7).
+	 * It is written in exactly one place -- dsi_pll_cmn_clk_cfg0_write() --
+	 * which is only reachable from dsi_7nm_pll_restore_state(), and that
+	 * requires phy->state_saved, which save_pll_state() only sets for the
+	 * master PHY (dsi_mgr_bridge_post_disable()). On a fresh enable the
+	 * slave therefore keeps its reset dividers, so copy just the divider
+	 * fields across from the master.
+	 */
+	if (pll_7nm->slave) {
+		const u32 div_mask =
+			DSI_7nm_PHY_CMN_CLK_CFG0_DIV_CTRL_3_0__MASK |
+			DSI_7nm_PHY_CMN_CLK_CFG0_DIV_CTRL_7_4__MASK;
+		void __iomem *mbase = pll_7nm->phy->base;
+		void __iomem *sbase = pll_7nm->slave->phy->base;
+		u32 m = readl(mbase + REG_DSI_7nm_PHY_CMN_CLK_CFG0);
+		u32 s = readl(sbase + REG_DSI_7nm_PHY_CMN_CLK_CFG0);
+
+		if ((m & div_mask) != (s & div_mask)) {
+			writel((s & ~div_mask) | (m & div_mask),
+			       sbase + REG_DSI_7nm_PHY_CMN_CLK_CFG0);
+			wmb();
+		}
+
+		/* Also mirror DSICLK_SEL (CLK_CFG1 bit 0) from master to slave */
+		{
+			u32 m_cfg1 = readl(mbase + REG_DSI_7nm_PHY_CMN_CLK_CFG1);
+			dsi_pll_cmn_clk_cfg1_update(pll_7nm->slave,
+				DSI_7nm_PHY_CMN_CLK_CFG1_DSICLK_SEL__MASK,
+				m_cfg1);
+		}
+	}
+
+	/*
 	 * ensure all PLL configurations are written prior to checking
 	 * for PLL lock.
 	 */
@@ -873,6 +908,7 @@ static int dsi_pll_7nm_init(struct msm_dsi_phy *phy)
 	spin_lock_init(&pll_7nm->pll_enable_lock);
 
 	pll_7nm->phy = phy;
+	phy->pll_data = pll_7nm;
 
 	ret = pll_7nm_register(pll_7nm, phy->provided_clocks->hws);
 	if (ret) {
