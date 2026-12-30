@@ -645,7 +645,6 @@ static int decide_core(struct venus_inst *inst)
 	unsigned long max_freq = ULONG_MAX;
 	struct device *dev = core->dev;
 	struct dev_pm_opp *opp;
-	int ret = 0;
 
 	if (legacy_binding) {
 		if (inst->session_type == VIDC_SESSION_TYPE_DEC)
@@ -693,11 +692,7 @@ static int decide_core(struct venus_inst *inst)
 	}
 
 done:
-	ret = hfi_session_set_property(inst, ptype, &cu);
-	if (ret)
-		return ret;
-
-	return ret;
+	return hfi_session_set_property(inst, ptype, &cu);
 }
 
 static int acquire_core(struct venus_inst *inst)
@@ -887,7 +882,7 @@ static int vcodec_domains_get(struct venus_core *core)
 	};
 	struct dev_pm_domain_attach_data opp_pd_data = {
 		.pd_names = res->opp_pmdomain,
-		.num_pd_names = 1,
+		.num_pd_names = res->opp_pmdomain_num,
 		.pd_flags = PD_FLAG_DEV_LINK_ON | PD_FLAG_REQUIRED_OPP,
 	};
 
@@ -904,6 +899,17 @@ skip_pmdomains:
 
 	/* Attach the power domain for setting performance state */
 	ret = devm_pm_domain_attach_list(dev, &opp_pd_data, &core->opp_pmdomain);
+	/* backwards compatibility for incomplete ABI SM8250 */
+	if (ret == -ENODEV && res->opp_pmdomain_num > 1 &&
+	    of_device_is_compatible(dev->of_node, "qcom,sm8250-venus")) {
+		struct dev_pm_domain_attach_data opp_pd_fallback = {
+			.pd_names = res->opp_pmdomain,
+			.num_pd_names = res->opp_pmdomain_num - 1,
+			.pd_flags = PD_FLAG_DEV_LINK_ON | PD_FLAG_REQUIRED_OPP,
+		};
+
+		ret = devm_pm_domain_attach_list(dev, &opp_pd_fallback, &core->opp_pmdomain);
+	}
 	if (ret < 0)
 		return ret;
 
@@ -989,7 +995,8 @@ static int core_get_v4(struct venus_core *core)
 	if (legacy_binding)
 		return 0;
 
-	ret = devm_pm_opp_set_clkname(dev, "core");
+	ret = devm_pm_opp_set_clkname(dev, (IS_V6(core) && res->vcodec_clks_num) ?
+				      res->vcodec0_clks[0] : "core");
 	if (ret)
 		return ret;
 
@@ -1043,9 +1050,26 @@ static int core_power_v4(struct venus_core *core, int on)
 		}
 
 		ret = core_clks_enable(core);
-		if (ret < 0 && pmctrl)
-			pm_runtime_put_sync(pmctrl);
+		if (ret < 0) {
+			if (pmctrl)
+				pm_runtime_put_sync(pmctrl);
+			return ret;
+		}
+
+		if (core->hwmode_dev && core->pmdomains) {
+			if (core->core0_usage_count && core->pmdomains->num_pds > 1)
+				dev_pm_genpd_set_hwmode(core->pmdomains->pd_devs[1], true);
+			if (core->core1_usage_count && core->pmdomains->num_pds > 2)
+				dev_pm_genpd_set_hwmode(core->pmdomains->pd_devs[2], true);
+		}
 	} else {
+		if (core->hwmode_dev && core->pmdomains) {
+			if (core->core0_usage_count && core->pmdomains->num_pds > 1)
+				dev_pm_genpd_set_hwmode(core->pmdomains->pd_devs[1], false);
+			if (core->core1_usage_count && core->pmdomains->num_pds > 2)
+				dev_pm_genpd_set_hwmode(core->pmdomains->pd_devs[2], false);
+		}
+
 		/* Drop the performance state vote */
 		if (core->opp_pmdomain)
 			dev_pm_opp_set_rate(dev, 0);

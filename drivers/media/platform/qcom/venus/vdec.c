@@ -4,6 +4,7 @@
  * Copyright (C) 2017 Linaro Ltd.
  */
 #include <linux/clk.h>
+#include <linux/dma-mapping.h>
 #include <linux/module.h>
 #include <linux/mod_devicetable.h>
 #include <linux/platform_device.h>
@@ -21,6 +22,12 @@
 #include "helpers.h"
 #include "vdec.h"
 #include "pm_helpers.h"
+
+static bool visible_capture_sizeimage;
+module_param(visible_capture_sizeimage, bool, 0644);
+
+static void *vdec_eos_va;
+static dma_addr_t vdec_eos_da;
 
 /*
  * Three resons to keep MPLANE formats (despite that the number of planes
@@ -228,6 +235,10 @@ vdec_try_fmt_common(struct venus_inst *inst, struct v4l2_format *f)
 			stride *= 2;
 
 		pfmt[0].sizeimage = szimage;
+		if (visible_capture_sizeimage && (pixmp->pixelformat == V4L2_PIX_FMT_NV12 || pixmp->pixelformat == V4L2_PIX_FMT_NV21)) {
+			unsigned int plane_stride = ALIGN(pixmp->width, 128);
+			pfmt[0].sizeimage = plane_stride * ALIGN(pixmp->height, 32) + plane_stride * ALIGN((pixmp->height + 1) >> 1, 16);
+		}
 		pfmt[0].bytesperline = ALIGN(stride, 128);
 	} else {
 		pfmt[0].sizeimage = clamp_t(u32, pfmt[0].sizeimage, 0, SZ_8M);
@@ -568,15 +579,21 @@ vdec_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_cmd *cmd)
 		fdata.buffer_type = HFI_BUFFER_INPUT;
 		fdata.flags |= HFI_BUFFERFLAG_EOS;
 
-		/* Send NULL EOS addr for only IRIS2 (SM8250),for firmware <= 1.0.87.
-		 * SC7280 also reports "1.0.<hash>" parsed as 1.0.0; restricting to IRIS2
-		 * avoids misapplying this quirk and breaking VP9 decode on SC7280.
+		/*
+		 * Send NULL EOS addr only for IRIS2 (SM8250) firmware <= 1.0.87.
+		 * Newer IRIS2 firmware (e.g. 1.0.93) rejects NULL packet_buffer on
+		 * H.264/HEVC EOS and faults in TrustZone SMMU on unmapped 0xdeadb000,
+		 * so pass a valid 4 KiB zeroed DMA buffer mapped in core->dev's IOMMU.
 		 */
-
-		if (IS_IRIS2(inst->core) && is_fw_rev_or_older(inst->core, 1, 0, 87))
+		if (IS_IRIS2(inst->core) && is_fw_rev_or_older(inst->core, 1, 0, 87)) {
 			fdata.device_addr = 0;
-		else
+		} else if (vdec_eos_da) {
+			fdata.device_addr = vdec_eos_da;
+			fdata.alloc_len = SZ_4K;
+			fdata.clnt_data = U32_MAX;
+		} else {
 			fdata.device_addr = 0xdeadb000;
+		}
 
 		ret = hfi_session_process_buf(inst, &fdata);
 
@@ -1510,8 +1527,9 @@ static void vdec_event_change(struct venus_inst *inst,
 	}
 
 	inst->fw_min_cnt = ev_data->buf_count;
-	/* overwriting this to 11 for vp9 due to fw bug */
-	if (inst->hfi_codec == HFI_VIDEO_CODEC_VP9)
+	/* overwriting this to 11 for vp8/vp9 due to fw bug reporting 64 */
+	if (inst->hfi_codec == HFI_VIDEO_CODEC_VP9 ||
+	    inst->hfi_codec == HFI_VIDEO_CODEC_VP8)
 		inst->fw_min_cnt = 11;
 
 	inst->out_width = ev_data->width;
@@ -1799,6 +1817,11 @@ static int vdec_probe(struct platform_device *pdev)
 			return ret;
 	}
 
+	if (!vdec_eos_va) {
+		vdec_eos_va = dma_alloc_attrs(core->dev, SZ_4K, &vdec_eos_da,
+					      GFP_KERNEL, DMA_ATTR_WRITE_COMBINE);
+	}
+
 	vdev = video_device_alloc();
 	if (!vdev)
 		return -ENOMEM;
@@ -1836,6 +1859,13 @@ static void vdec_remove(struct platform_device *pdev)
 
 	video_unregister_device(core->vdev_dec);
 	pm_runtime_disable(core->dev_dec);
+
+	if (vdec_eos_va) {
+		dma_free_attrs(core->dev, SZ_4K, vdec_eos_va, vdec_eos_da,
+			       DMA_ATTR_WRITE_COMBINE);
+		vdec_eos_va = NULL;
+		vdec_eos_da = 0;
+	}
 
 	if (core->pm_ops->vdec_put)
 		core->pm_ops->vdec_put(core->dev_dec);

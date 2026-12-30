@@ -485,4 +485,8 @@ config RADIO_ZOLTRIX_PORT
 
 endif # V4L_RADIO_ISA_DRIVERS
 
+config RADIO_RTC6226
+	tristate "Richwave RTC6226 I2C FM Radio Receiver"
+	depends on I2C && VIDEO_DEV
+
 endif # RADIO_ADAPTERS

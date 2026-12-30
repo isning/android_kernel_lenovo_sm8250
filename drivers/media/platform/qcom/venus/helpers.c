@@ -513,11 +513,20 @@ session_process_buf(struct venus_inst *inst, struct vb2_v4l2_buffer *vbuf)
 
 	if (type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
 		fdata.buffer_type = HFI_BUFFER_INPUT;
-		fdata.filled_len = vb2_get_plane_payload(vb, 0);
 		fdata.offset = vb->planes[0].data_offset;
+		fdata.filled_len = vb2_get_plane_payload(vb, 0);
+		if (fdata.filled_len >= fdata.offset)
+			fdata.filled_len -= fdata.offset;
 
 		if (vbuf->flags & V4L2_BUF_FLAG_LAST || !fdata.filled_len)
 			fdata.flags |= HFI_BUFFERFLAG_EOS;
+
+		if (!fdata.filled_len && IS_IRIS2(inst->core) &&
+		    is_fw_rev_or_older(inst->core, 1, 0, 87) &&
+		    (!inst->fmt_out ||
+		     (inst->fmt_out->pixfmt != V4L2_PIX_FMT_VP8 &&
+		      inst->fmt_out->pixfmt != V4L2_PIX_FMT_VP9)))
+			fdata.device_addr = 0;
 
 		if (inst->session_type == VIDC_SESSION_TYPE_DEC)
 			put_ts_metadata(inst, vbuf);
@@ -966,6 +975,9 @@ static u32 get_framesize_raw_nv12_ubwc(u32 width, u32 height)
 	u32 y_stride, y_plane;
 	u32 uv_meta_stride, uv_meta_plane;
 	u32 uv_stride, uv_plane;
+	u32 half_height = (height + 1) >> 1;
+	u32 il_y_meta_plane, il_y_plane, il_uv_meta_plane, il_uv_plane;
+	u32 prog_size, il_size;
 	u32 extradata = SZ_16K;
 
 	y_meta_stride = ALIGN(DIV_ROUND_UP(width, 32), 64);
@@ -975,15 +987,30 @@ static u32 get_framesize_raw_nv12_ubwc(u32 width, u32 height)
 	y_stride = ALIGN(width, 128);
 	y_plane = ALIGN(y_stride * ALIGN(height, 32), SZ_4K);
 
-	uv_meta_stride = ALIGN(DIV_ROUND_UP(width / 2, 16), 64);
-	uv_meta_plane = uv_meta_stride * ALIGN(DIV_ROUND_UP(height / 2, 8), 16);
+	uv_meta_stride = ALIGN(DIV_ROUND_UP((width + 1) >> 1, 16), 64);
+	uv_meta_plane = uv_meta_stride * ALIGN(DIV_ROUND_UP((height + 1) >> 1, 8), 16);
 	uv_meta_plane = ALIGN(uv_meta_plane, SZ_4K);
 
 	uv_stride = ALIGN(width, 128);
-	uv_plane = ALIGN(uv_stride * ALIGN(height / 2, 32), SZ_4K);
+	uv_plane = ALIGN(uv_stride * ALIGN((height + 1) >> 1, 32), SZ_4K);
 
-	return ALIGN(y_meta_plane + y_plane + uv_meta_plane + uv_plane +
-		     max(extradata, y_stride * 48), SZ_4K);
+	prog_size = ALIGN(y_meta_plane + y_plane + uv_meta_plane + uv_plane +
+			  max(extradata, y_stride * 48), SZ_4K);
+
+	/* Match Qualcomm msm_media_info.h VENUS_BUFFER_SIZE(COLOR_FMT_NV12_UBWC)
+	 * two-field UBWC DPB layout expected by retail SM8250 venus.bin firmware.
+	 */
+	il_y_meta_plane = ALIGN(y_meta_stride * ALIGN(DIV_ROUND_UP(half_height, 8), 16), SZ_4K);
+	il_y_plane = ALIGN(y_stride * ALIGN(half_height, 32), SZ_4K);
+	il_uv_meta_plane = ALIGN(uv_meta_stride *
+				 ALIGN(DIV_ROUND_UP((half_height + 1) >> 1, 8), 16), SZ_4K);
+	il_uv_plane = ALIGN(uv_stride * ALIGN((half_height + 1) >> 1, 32), SZ_4K);
+	il_size = ALIGN((il_y_meta_plane + il_y_plane + il_uv_meta_plane + il_uv_plane) * 2 +
+			max(extradata + SZ_8K, y_stride * 48), SZ_4K);
+	if (width >= 2400 && height >= 2400)
+		il_size = ALIGN(il_size + ALIGN(width, 512) * 512, SZ_4K);
+
+	return max(prog_size, il_size);
 }
 
 static u32 get_framesize_raw_p010(u32 width, u32 height)
@@ -1462,6 +1489,10 @@ int venus_helper_vb2_buf_prepare(struct vb2_buffer *vb)
 	struct venus_inst *inst = vb2_get_drv_priv(vb->vb2_queue);
 	unsigned int out_buf_size = venus_helper_get_opb_size(inst);
 	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
+	struct venus_buffer *buf = to_venus_buffer(vbuf);
+
+	buf->size = vb2_plane_size(vb, 0);
+	buf->dma_addr = vb2_dma_contig_plane_dma_addr(vb, 0);
 
 	if (V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type)) {
 		if (vbuf->field == V4L2_FIELD_ANY)
@@ -1502,10 +1533,12 @@ void venus_helper_vb2_buf_queue(struct vb2_buffer *vb)
 
 	v4l2_m2m_buf_queue(m2m_ctx, vbuf);
 
-	/* Skip processing queued capture buffers after LAST flag */
+	/* Skip processing queued capture buffers before capture setup completes or during DRC */
 	if (inst->session_type == VIDC_SESSION_TYPE_DEC &&
 	    V4L2_TYPE_IS_CAPTURE(vb->vb2_queue->type) &&
-	    inst->codec_state == VENUS_DEC_STATE_DRC)
+	    (inst->codec_state == VENUS_DEC_STATE_INIT ||
+	     inst->codec_state == VENUS_DEC_STATE_CAPTURE_SETUP ||
+	     inst->codec_state == VENUS_DEC_STATE_DRC))
 		return;
 
 	cache_payload(inst, vb);
