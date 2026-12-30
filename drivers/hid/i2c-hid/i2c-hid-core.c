@@ -41,6 +41,12 @@
 #include <drm/drm_panel.h>
 
 #include "../hid-ids.h"
+#ifndef I2C_VENDOR_ID_ELAN
+#define I2C_VENDOR_ID_ELAN 0x04f3
+#endif
+#ifndef I2C_VENDOR_ID_LENOVO
+#define I2C_VENDOR_ID_LENOVO 0x17ef
+#endif
 #include "i2c-hid.h"
 
 /* quirks to control the device */
@@ -52,6 +58,7 @@
 #define I2C_HID_QUIRK_NO_SLEEP_ON_SUSPEND	BIT(5)
 #define I2C_HID_QUIRK_DELAY_WAKEUP_AFTER_RESUME BIT(6)
 #define I2C_HID_QUIRK_RE_POWER_ON		BIT(7)
+#define I2C_HID_QUIRK_LENOVO_POGO_MCU		BIT(8)
 
 /* Command opcodes */
 #define I2C_HID_OPCODE_RESET			0x01
@@ -66,6 +73,7 @@
 /* flags */
 #define I2C_HID_STARTED		0
 #define I2C_HID_RESET_PENDING	1
+#define I2C_HID_REMOVING	2
 
 #define I2C_HID_PWR_ON		0x00
 #define I2C_HID_PWR_SLEEP	0x01
@@ -115,6 +123,18 @@ struct i2c_hid {
 	struct work_struct	panel_follower_work;
 	bool			is_panel_follower;
 	bool			panel_follower_work_finished;
+
+	u32			initial_quirks;
+	struct mutex		pogo_lock;
+	struct work_struct	pogo_work;
+	char			*pogo_rdesc;
+	unsigned int		pogo_rsize;
+	bool			pogo_mcu_seen_status;
+	bool			pogo_kb_connected;
+	u8			pogo_status_flags;
+	u8			pogo_host_ver;
+	u8			pogo_kb_ver;
+	u8			pogo_tpd_ver;
 };
 
 static const struct i2c_hid_quirks {
@@ -149,6 +169,18 @@ static const struct i2c_hid_quirks {
 		 I2C_HID_QUIRK_BOGUS_IRQ },
 	{ I2C_VENDOR_ID_GOODIX, I2C_DEVICE_ID_GOODIX_0D42,
 		 I2C_HID_QUIRK_DELAY_WAKEUP_AFTER_RESUME },
+	/*
+	 * Lenovo TB-J716F Pogo keyboard (17EF:610B) and Elan clickpad
+	 * (04F3:3164) do not acknowledge SET_POWER(PWR_ON) on resume; skip
+	 * SET_POWER(SLEEP) during system suspend.
+	 */
+	{ I2C_VENDOR_ID_LENOVO, 0x610b,
+		 I2C_HID_QUIRK_NO_SLEEP_ON_SUSPEND |
+		 I2C_HID_QUIRK_BAD_INPUT_SIZE |
+		 I2C_HID_QUIRK_LENOVO_POGO_MCU },
+	{ I2C_VENDOR_ID_ELAN, 0x3164,
+		 I2C_HID_QUIRK_NO_SLEEP_ON_SUSPEND |
+		 I2C_HID_QUIRK_BAD_INPUT_SIZE },
 	{ 0, 0 }
 };
 
@@ -290,8 +322,12 @@ static int i2c_hid_get_report(struct i2c_hid *ihid,
 	error = i2c_hid_xfer(ihid, ihid->cmdbuf, length,
 			     ihid->rawbuf, recv_len + sizeof(__le16));
 	if (error) {
-		dev_err(&ihid->client->dev,
-			"failed to get a report from device: %d\n", error);
+		if (error == -ENXIO)
+			dev_dbg(&ihid->client->dev,
+				"failed to get a report from detached device: %d\n", error);
+		else
+			dev_err(&ihid->client->dev,
+				"failed to get a report from device: %d\n", error);
 		return error;
 	}
 
@@ -389,8 +425,12 @@ static int i2c_hid_set_or_send_report(struct i2c_hid *ihid,
 
 	error = i2c_hid_xfer(ihid, ihid->cmdbuf, length, NULL, 0);
 	if (error) {
-		dev_err(&ihid->client->dev,
-			"failed to set a report to device: %d\n", error);
+		if (error == -ENXIO)
+			dev_dbg(&ihid->client->dev,
+				"failed to set a report to detached device: %d\n", error);
+		else
+			dev_err(&ihid->client->dev,
+				"failed to set a report to device: %d\n", error);
 		return error;
 	}
 
@@ -570,14 +610,76 @@ static void i2c_hid_get_input(struct i2c_hid *ihid)
 
 	i2c_hid_dbg(ihid, "input: %*ph\n", ret_size, ihid->inbuf);
 
-	if (test_bit(I2C_HID_STARTED, &ihid->flags)) {
-		if (ihid->hid->group != HID_GROUP_RMI)
-			pm_wakeup_event(&ihid->client->dev, 0);
+	if ((ihid->quirks & I2C_HID_QUIRK_LENOVO_POGO_MCU) &&
+	    ret_size > sizeof(__le16)) {
+		u8 report_id = ihid->inbuf[sizeof(__le16)];
 
-		hid_safe_input_report(ihid->hid, HID_INPUT_REPORT,
-				      ihid->inbuf + sizeof(__le16),
-				      ihid->bufsize - sizeof(__le16),
-				      ret_size - sizeof(__le16), 1);
+		/*
+		 * Lenovo TB-J716F on-board Pogo Host MCU (4-0061, 17EF:610B)
+		 * emits vendor Input Report ID 0x06 on magnetic keyboard
+		 * attach/detach, cradle dock, Fn+Touchpad toggle, and Hall fold:
+		 *   byte[1] bit 0: kb_connect (1 = attached, 0 = detached)
+		 *   byte[1] bit 3: cradleconnect
+		 *   byte[1] bit 6: tpd_status
+		 *   byte[1] bit 7: hall_status
+		 *   byte[2..4]:    hostmcuver, kbver, tpdver
+		 */
+		if (report_id == 0x06) {
+			if (ret_size >= sizeof(__le16) + 2) {
+				u8 flags = ihid->inbuf[sizeof(__le16) + 1];
+				bool kb_conn = !!(flags & BIT(0));
+				bool prev_conn = READ_ONCE(ihid->pogo_kb_connected);
+				bool first = !READ_ONCE(ihid->pogo_mcu_seen_status);
+
+				if (ret_size >= sizeof(__le16) + 5) {
+					ihid->pogo_host_ver = ihid->inbuf[sizeof(__le16) + 2];
+					ihid->pogo_kb_ver = ihid->inbuf[sizeof(__le16) + 3];
+					ihid->pogo_tpd_ver = ihid->inbuf[sizeof(__le16) + 4];
+				}
+				if (first || ihid->pogo_status_flags != flags) {
+					ihid->pogo_status_flags = flags;
+					dev_info(&ihid->client->dev,
+						 "Lenovo Pogo status: kb_connect=%d cradle=%d tpd=%d hall=%d (mcu=0x%02x kb=0x%02x tp=0x%02x)\n",
+						 kb_conn,
+						 !!(flags & BIT(3)),
+						 !!(flags & BIT(6)),
+						 !!(flags & BIT(7)),
+						 ihid->pogo_host_ver,
+						 ihid->pogo_kb_ver,
+						 ihid->pogo_tpd_ver);
+				}
+				WRITE_ONCE(ihid->pogo_kb_connected, kb_conn);
+				WRITE_ONCE(ihid->pogo_mcu_seen_status, true);
+				if (kb_conn && !prev_conn)
+					pm_wakeup_dev_event(&ihid->client->dev, 200, true);
+				if (!test_bit(I2C_HID_REMOVING, &ihid->flags))
+					schedule_work(&ihid->pogo_work);
+			}
+			return;
+		}
+
+		if (!test_bit(I2C_HID_STARTED, &ihid->flags) &&
+		    !READ_ONCE(ihid->pogo_kb_connected)) {
+			WRITE_ONCE(ihid->pogo_kb_connected, true);
+			pm_wakeup_dev_event(&ihid->client->dev, 200, true);
+			if (!test_bit(I2C_HID_REMOVING, &ihid->flags))
+				schedule_work(&ihid->pogo_work);
+			return;
+		}
+	}
+
+	if (test_bit(I2C_HID_STARTED, &ihid->flags)) {
+		struct hid_device *hid = READ_ONCE(ihid->hid);
+
+		if (hid) {
+			if (hid->group != HID_GROUP_RMI)
+				pm_wakeup_event(&ihid->client->dev, 0);
+
+			hid_safe_input_report(hid, HID_INPUT_REPORT,
+					      ihid->inbuf + sizeof(__le16),
+					      ihid->bufsize - sizeof(__le16),
+					      ret_size - sizeof(__le16), 1);
+		}
 	}
 
 	return;
@@ -759,6 +861,9 @@ static int i2c_hid_parse(struct hid_device *hid)
 		dbg_hid("weird size of report descriptor (%u)\n", rsize);
 		return -EINVAL;
 	}
+
+	if ((ihid->quirks & I2C_HID_QUIRK_LENOVO_POGO_MCU) && ihid->pogo_rdesc)
+		return hid_parse_report(hid, ihid->pogo_rdesc, ihid->pogo_rsize);
 
 	mutex_lock(&ihid->reset_lock);
 	do {
@@ -974,12 +1079,14 @@ static void i2c_hid_core_restore_sequence(struct i2c_hid *ihid)
 static int i2c_hid_core_suspend(struct i2c_hid *ihid, bool force_poweroff)
 {
 	struct i2c_client *client = ihid->client;
-	struct hid_device *hid = ihid->hid;
+	struct hid_device *hid = READ_ONCE(ihid->hid);
 	int ret;
 
-	ret = hid_driver_suspend(hid, PMSG_SUSPEND);
-	if (ret < 0)
-		return ret;
+	if (hid) {
+		ret = hid_driver_suspend(hid, PMSG_SUSPEND);
+		if (ret < 0)
+			return ret;
+	}
 
 	/* Save some power */
 	if (!(ihid->quirks & I2C_HID_QUIRK_NO_SLEEP_ON_SUSPEND))
@@ -996,7 +1103,7 @@ static int i2c_hid_core_suspend(struct i2c_hid *ihid, bool force_poweroff)
 static int i2c_hid_core_resume(struct i2c_hid *ihid)
 {
 	struct i2c_client *client = ihid->client;
-	struct hid_device *hid = ihid->hid;
+	struct hid_device *hid = READ_ONCE(ihid->hid);
 	int ret;
 
 	if (!device_may_wakeup(&client->dev))
@@ -1025,14 +1132,17 @@ static int i2c_hid_core_resume(struct i2c_hid *ihid)
 		if (ret == 0)
 			ret = i2c_hid_finish_hwreset(ihid);
 		mutex_unlock(&ihid->reset_lock);
-	} else {
+	} else if (!(device_may_wakeup(&client->dev) &&
+		     (ihid->quirks & I2C_HID_QUIRK_NO_SLEEP_ON_SUSPEND))) {
 		ret = i2c_hid_set_power(ihid, I2C_HID_PWR_ON);
+	} else {
+		ret = 0;
 	}
 
 	if (ret)
 		return ret;
 
-	return hid_driver_reset_resume(hid);
+	return hid ? hid_driver_reset_resume(hid) : 0;
 }
 
 /*
@@ -1221,6 +1331,176 @@ static int i2c_hid_core_register_panel_follower(struct i2c_hid *ihid)
 	return 0;
 }
 
+static int i2c_hid_match_dev_name(struct device *dev, const void *data)
+{
+	return strcmp(dev_name(dev), data) == 0;
+}
+
+static struct hid_device *i2c_hid_pogo_alloc_hid(struct i2c_hid *ihid)
+{
+	struct i2c_client *client = ihid->client;
+	struct hid_device *hid;
+
+	hid = hid_allocate_device();
+	if (IS_ERR(hid))
+		return hid;
+
+	hid->driver_data = client;
+	hid->ll_driver = &i2c_hid_ll_driver;
+	hid->dev.parent = &client->dev;
+	hid->bus = BUS_I2C;
+	hid->version = le16_to_cpu(ihid->hdesc.bcdVersion);
+	hid->vendor = le16_to_cpu(ihid->hdesc.wVendorID);
+	hid->product = le16_to_cpu(ihid->hdesc.wProductID);
+	hid->initial_quirks = ihid->initial_quirks |
+			      i2c_hid_get_dmi_quirks(hid->vendor, hid->product);
+
+	snprintf(hid->name, sizeof(hid->name), "%s %04X:%04X",
+		 client->name, (u16)hid->vendor, (u16)hid->product);
+	strscpy(hid->phys, dev_name(&client->dev), sizeof(hid->phys));
+
+	return hid;
+}
+
+static void ihid_pogo_hotplug_work(struct work_struct *work)
+{
+	struct i2c_hid *ihid = container_of(work, struct i2c_hid, pogo_work);
+	struct device *tp_dev;
+	bool want_conn;
+
+	if (test_bit(I2C_HID_REMOVING, &ihid->flags))
+		return;
+
+	mutex_lock(&ihid->pogo_lock);
+	if (test_bit(I2C_HID_REMOVING, &ihid->flags)) {
+		mutex_unlock(&ihid->pogo_lock);
+		return;
+	}
+
+	want_conn = READ_ONCE(ihid->pogo_kb_connected);
+	if (want_conn && !ihid->hid) {
+		struct hid_device *hid = i2c_hid_pogo_alloc_hid(ihid);
+
+		if (!IS_ERR(hid)) {
+			WRITE_ONCE(ihid->hid, hid);
+			if (hid_add_device(hid)) {
+				WRITE_ONCE(ihid->hid, NULL);
+				hid_destroy_device(hid);
+			} else {
+				dev_info(&ihid->client->dev,
+					 "Lenovo Pogo magnetic keyboard attached\n");
+			}
+		}
+	} else if (!want_conn && ihid->hid) {
+		struct hid_device *hid = ihid->hid;
+
+		clear_bit(I2C_HID_STARTED, &ihid->flags);
+		synchronize_irq(ihid->client->irq);
+		WRITE_ONCE(ihid->hid, NULL);
+		hid_destroy_device(hid);
+		dev_info(&ihid->client->dev,
+			 "Lenovo Pogo magnetic keyboard detached\n");
+	}
+	mutex_unlock(&ihid->pogo_lock);
+
+	tp_dev = bus_find_device(&i2c_bus_type, NULL, "1-0060",
+				 i2c_hid_match_dev_name);
+	if (tp_dev) {
+		if (want_conn) {
+			msleep(150);
+			if (!tp_dev->driver && READ_ONCE(ihid->pogo_kb_connected)) {
+				int ret = device_attach(tp_dev);
+
+				if (ret < 0)
+					dev_dbg(&ihid->client->dev,
+						"Pogo touchpad attach returned %d\n",
+						ret);
+			}
+		} else if (tp_dev->driver) {
+			struct i2c_client *tp_client = to_i2c_client(tp_dev);
+
+			if (i2c_smbus_read_byte(tp_client) < 0)
+				device_release_driver(tp_dev);
+		}
+		put_device(tp_dev);
+	}
+}
+
+static int i2c_hid_pogo_init_mcu(struct i2c_hid *ihid)
+{
+	struct i2c_client *client = ihid->client;
+	struct device *tp_dev;
+	unsigned int rsize;
+	int tries = 3;
+	int ret;
+
+	rsize = le16_to_cpu(ihid->hdesc.wReportDescLength);
+	if (!rsize || rsize > HID_MAX_DESCRIPTOR_SIZE)
+		return -EINVAL;
+
+	ihid->pogo_rdesc = kzalloc(rsize, GFP_KERNEL);
+	if (!ihid->pogo_rdesc)
+		return -ENOMEM;
+	ihid->pogo_rsize = rsize;
+
+	/* Destroy boot placeholder hid_device; hotplug work owns lifecycle. */
+	if (ihid->hid) {
+		hid_destroy_device(ihid->hid);
+		ihid->hid = NULL;
+	}
+
+	enable_irq(client->irq);
+
+	mutex_lock(&ihid->reset_lock);
+	do {
+		ret = i2c_hid_start_hwreset(ihid);
+		if (ret == 0)
+			ret = i2c_hid_finish_hwreset(ihid);
+		else
+			msleep(200);
+	} while (tries-- > 0 && ret);
+	mutex_unlock(&ihid->reset_lock);
+
+	if (ret) {
+		disable_irq(client->irq);
+		kfree(ihid->pogo_rdesc);
+		ihid->pogo_rdesc = NULL;
+		return ret;
+	}
+
+	ret = i2c_hid_read_register(ihid, ihid->hdesc.wReportDescRegister,
+				    ihid->pogo_rdesc, rsize);
+	if (ret) {
+		disable_irq(client->irq);
+		kfree(ihid->pogo_rdesc);
+		ihid->pogo_rdesc = NULL;
+		return ret;
+	}
+
+	/* Allow post-reset Report ID 0x06 status IRQ from Host MCU to arrive. */
+	msleep(60);
+
+	if (!READ_ONCE(ihid->pogo_mcu_seen_status)) {
+		bool attached = false;
+
+		tp_dev = bus_find_device(&i2c_bus_type, NULL, "1-0060",
+					 i2c_hid_match_dev_name);
+		if (tp_dev) {
+			if (tp_dev->driver ||
+			    i2c_smbus_read_byte(to_i2c_client(tp_dev)) >= 0)
+				attached = true;
+			put_device(tp_dev);
+		}
+		WRITE_ONCE(ihid->pogo_kb_connected, attached);
+		dev_info(&client->dev,
+			 "Lenovo Pogo Host MCU ready (initial kb_connect=%d via touchpad probe)\n",
+			 attached);
+	}
+
+	schedule_work(&ihid->pogo_work);
+	return 0;
+}
+
 int i2c_hid_core_probe(struct i2c_client *client, struct i2chid_ops *ops,
 		       u16 hid_descriptor_address, u32 quirks)
 {
@@ -1253,11 +1533,14 @@ int i2c_hid_core_probe(struct i2c_client *client, struct i2chid_ops *ops,
 	ihid->client = client;
 	ihid->wHIDDescRegister = cpu_to_le16(hid_descriptor_address);
 	ihid->is_panel_follower = drm_is_panel_follower(&client->dev);
+	ihid->initial_quirks = quirks;
 
 	init_waitqueue_head(&ihid->wait);
 	mutex_init(&ihid->cmd_lock);
 	mutex_init(&ihid->reset_lock);
+	mutex_init(&ihid->pogo_lock);
 	INIT_WORK(&ihid->panel_follower_work, ihid_core_panel_follower_work);
+	INIT_WORK(&ihid->pogo_work, ihid_pogo_hotplug_work);
 
 	/* we need to allocate the command buffer without knowing the maximum
 	 * size of the reports. Let's use HID_MIN_BUFFER_SIZE, then we do the
@@ -1297,11 +1580,13 @@ int i2c_hid_core_probe(struct i2c_client *client, struct i2chid_ops *ops,
 		goto err_power_down;
 
 	/*
-	 * If we're a panel follower, we'll register when the panel turns on;
-	 * otherwise we do it right away.
+	 * Defer hid_add_device() for panel followers and for always-on Pogo
+	 * Host MCUs until the physical keyboard is attached.
 	 */
 	if (ihid->is_panel_follower)
 		ret = i2c_hid_core_register_panel_follower(ihid);
+	else if (ihid->quirks & I2C_HID_QUIRK_LENOVO_POGO_MCU)
+		ret = i2c_hid_pogo_init_mcu(ihid);
 	else
 		ret = i2c_hid_core_register_hid(ihid);
 	if (ret)
@@ -1315,7 +1600,9 @@ err_power_down:
 	if (!ihid->is_panel_follower)
 		i2c_hid_core_power_down(ihid);
 err_destroy_device:
-	hid_destroy_device(hid);
+	if (ihid->hid)
+		hid_destroy_device(ihid->hid);
+	kfree(ihid->pogo_rdesc);
 err_free_buffers:
 	i2c_hid_free_buffers(ihid);
 
@@ -1328,6 +1615,9 @@ void i2c_hid_core_remove(struct i2c_client *client)
 	struct i2c_hid *ihid = i2c_get_clientdata(client);
 	struct hid_device *hid;
 
+	set_bit(I2C_HID_REMOVING, &ihid->flags);
+	cancel_work_sync(&ihid->pogo_work);
+
 	/*
 	 * If we're a follower, the act of unfollowing will cause us to be
 	 * powered down. Otherwise we need to manually do it.
@@ -1337,10 +1627,16 @@ void i2c_hid_core_remove(struct i2c_client *client)
 	else
 		i2c_hid_core_suspend(ihid, true);
 
+	mutex_lock(&ihid->pogo_lock);
 	hid = ihid->hid;
-	hid_destroy_device(hid);
+	ihid->hid = NULL;
+	mutex_unlock(&ihid->pogo_lock);
+	if (hid)
+		hid_destroy_device(hid);
 
 	free_irq(client->irq, ihid);
+	kfree(ihid->pogo_rdesc);
+	ihid->pogo_rdesc = NULL;
 
 	if (ihid->bufsize)
 		i2c_hid_free_buffers(ihid);
@@ -1350,6 +1646,9 @@ EXPORT_SYMBOL_GPL(i2c_hid_core_remove);
 void i2c_hid_core_shutdown(struct i2c_client *client)
 {
 	struct i2c_hid *ihid = i2c_get_clientdata(client);
+
+	set_bit(I2C_HID_REMOVING, &ihid->flags);
+	cancel_work_sync(&ihid->pogo_work);
 
 	i2c_hid_set_power(ihid, I2C_HID_PWR_SLEEP);
 	free_irq(client->irq, ihid);
