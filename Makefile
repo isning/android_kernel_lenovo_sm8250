@@ -622,8 +622,6 @@ KBUILD_RUSTFLAGS := $(rust_common_flags) \
 		    -Crelocation-model=static \
 		    -Zfunction-sections=n \
 		    -Zmerge-functions=disabled \
-		    -Zomit-crate-disambiguators=y \
-		    -Zomit-impl-disambiguators=y \
 		    -Wclippy::float_arithmetic
 KBUILD_RUSTFLAGS_OPTION_CHKS :=
 
@@ -904,6 +902,11 @@ endif
 # depends on `opt-level` and `debug-assertions`, respectively.
 KBUILD_RUSTFLAGS += -Cdebug-assertions=$(if $(CONFIG_RUST_DEBUG_ASSERTIONS),y,n)
 KBUILD_RUSTFLAGS += -Coverflow-checks=$(if $(CONFIG_RUST_OVERFLOW_CHECKS),y,n)
+
+ifdef CONFIG_RUST
+KBUILD_RUSTFLAGS += $(call rustc-option,-Zomit-crate-disambiguators=y)
+KBUILD_RUSTFLAGS += $(call rustc-option,-Zomit-impl-disambiguators=y)
+endif
 
 # Tell gcc to never replace conditional load with a non-conditional one
 ifdef CONFIG_CC_IS_GCC
