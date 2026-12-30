@@ -108,12 +108,7 @@ static struct platform_driver qcom_qseecom_driver = {
 	},
 	.probe = qcom_qseecom_probe,
 };
-
-static int __init qcom_qseecom_init(void)
-{
-	return platform_driver_register(&qcom_qseecom_driver);
-}
-subsys_initcall(qcom_qseecom_init);
+module_platform_driver(qcom_qseecom_driver);
 
 MODULE_AUTHOR("Maximilian Luz <luzmaximilian@gmail.com>");
 MODULE_DESCRIPTION("Driver for the Qualcomm SEE (QSEECOM) interface");

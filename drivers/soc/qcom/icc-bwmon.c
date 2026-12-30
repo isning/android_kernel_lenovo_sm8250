@@ -642,6 +642,42 @@ static irqreturn_t bwmon_intr(int irq, void *dev_id)
 	return IRQ_WAKE_THREAD;
 }
 
+static struct dev_pm_opp *bwmon_opp_find_bw_floor(struct device *dev,
+						  unsigned int *bw, int index)
+{
+	struct dev_pm_opp *best_opp = ERR_PTR(-ERANGE);
+	unsigned int best_bw = 0;
+	unsigned int cur = 0;
+
+	while (cur <= *bw) {
+		unsigned int probe = cur;
+		struct dev_pm_opp *opp = dev_pm_opp_find_bw_ceil(dev, &probe, index);
+
+		if (IS_ERR(opp)) {
+			if (PTR_ERR(opp) == -ERANGE)
+				break;
+			if (!IS_ERR(best_opp))
+				dev_pm_opp_put(best_opp);
+			return opp;
+		}
+		if (probe > *bw) {
+			dev_pm_opp_put(opp);
+			break;
+		}
+		if (!IS_ERR(best_opp))
+			dev_pm_opp_put(best_opp);
+		best_opp = opp;
+		best_bw = probe;
+		if (probe == UINT_MAX)
+			break;
+		cur = probe + 1;
+	}
+
+	if (!IS_ERR(best_opp))
+		*bw = best_bw;
+	return best_opp;
+}
+
 static irqreturn_t bwmon_intr_thread(int irq, void *dev_id)
 {
 	struct icc_bwmon *bwmon = dev_id;
@@ -654,7 +690,7 @@ static irqreturn_t bwmon_intr_thread(int irq, void *dev_id)
 
 	target_opp = dev_pm_opp_find_bw_ceil(bwmon->dev, &bw_kbps, 0);
 	if (IS_ERR(target_opp) && PTR_ERR(target_opp) == -ERANGE)
-		target_opp = dev_pm_opp_find_bw_floor(bwmon->dev, &bw_kbps, 0);
+		target_opp = bwmon_opp_find_bw_floor(bwmon->dev, &bw_kbps, 0);
 
 	if (IS_ERR(target_opp))
 		return IRQ_HANDLED;
@@ -662,7 +698,7 @@ static irqreturn_t bwmon_intr_thread(int irq, void *dev_id)
 	bwmon->target_kbps = bw_kbps;
 
 	bw_kbps--;
-	opp = dev_pm_opp_find_bw_floor(bwmon->dev, &bw_kbps, 0);
+	opp = bwmon_opp_find_bw_floor(bwmon->dev, &bw_kbps, 0);
 	if (IS_ERR(opp) && PTR_ERR(opp) == -ERANGE)
 		down_kbps = bwmon->target_kbps;
 	else
@@ -776,7 +812,7 @@ static int bwmon_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, ret, "failed to add OPP table\n");
 
 	bwmon->max_bw_kbps = UINT_MAX;
-	opp = dev_pm_opp_find_bw_floor(dev, &bwmon->max_bw_kbps, 0);
+	opp = bwmon_opp_find_bw_floor(dev, &bwmon->max_bw_kbps, 0);
 	if (IS_ERR(opp))
 		return dev_err_probe(dev, PTR_ERR(opp), "failed to find max peak bandwidth\n");
 	dev_pm_opp_put(opp);

@@ -15,6 +15,7 @@
 #include <linux/tee_core.h>
 #include <linux/uaccess.h>
 #include <linux/uio.h>
+#include <linux/vmalloc.h>
 #include "tee_private.h"
 
 struct tee_shm_dma_mem {
@@ -578,6 +579,9 @@ static int tee_shm_fop_mmap(struct file *filp, struct vm_area_struct *vma)
 	/* check for overflowing the buffer's size */
 	if (vma->vm_pgoff + vma_pages(vma) > shm->size >> PAGE_SHIFT)
 		return -EINVAL;
+
+	if (is_vmalloc_addr(shm->kaddr))
+		return remap_vmalloc_range(vma, shm->kaddr, vma->vm_pgoff);
 
 	return remap_pfn_range(vma, vma->vm_start, shm->paddr >> PAGE_SHIFT,
 			       size, vma->vm_page_prot);

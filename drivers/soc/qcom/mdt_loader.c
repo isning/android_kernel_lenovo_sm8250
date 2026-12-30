@@ -332,6 +332,63 @@ static bool qcom_mdt_bins_are_split(const struct firmware *fw)
 	return false;
 }
 
+static bool mdt_phdr_has_payload(const struct elf32_phdr *phdr)
+{
+	return phdr->p_filesz != 0;
+}
+
+ssize_t qcom_mdt_get_image_size(const struct firmware *fw)
+{
+	const struct elf32_phdr *phdrs;
+	const struct elf32_hdr *ehdr;
+	size_t size;
+	int i;
+
+	if (!mdt_header_valid(fw))
+		return -EINVAL;
+	if (!qcom_mdt_bins_are_split(fw))
+		return fw->size;
+
+	ehdr = (struct elf32_hdr *)fw->data;
+	phdrs = (struct elf32_phdr *)(fw->data + ehdr->e_phoff);
+	size = fw->size;
+	for (i = 0; i < ehdr->e_phnum; i++) {
+		if (!mdt_phdr_has_payload(&phdrs[i])) continue;
+		if (size + phdrs[i].p_filesz < size) return -EINVAL;
+		size += phdrs[i].p_filesz;
+	}
+	return size;
+}
+EXPORT_SYMBOL_GPL(qcom_mdt_get_image_size);
+
+ssize_t qcom_mdt_read_image(struct device *dev, const struct firmware *fw,
+			    const char *fw_name, void *mem, size_t mem_size)
+{
+	const struct elf32_phdr *phdrs;
+	const struct elf32_hdr *ehdr;
+	size_t off;
+	ssize_t ret;
+	int i;
+
+	ret = qcom_mdt_get_image_size(fw);
+	if (ret < 0) return ret;
+	if (mem_size < (size_t)ret) return -ENOSPC;
+	memcpy(mem, fw->data, fw->size);
+	if (!qcom_mdt_bins_are_split(fw)) return fw->size;
+
+	ehdr = (struct elf32_hdr *)fw->data;
+	phdrs = (struct elf32_phdr *)(fw->data + ehdr->e_phoff);
+	off = fw->size;
+	for (i = 0; i < ehdr->e_phnum; i++) {
+		if (!mdt_phdr_has_payload(&phdrs[i])) continue;
+		ret = mdt_load_split_segment(mem + off, phdrs, i, fw_name, dev);
+		if (ret) return ret;
+		off += phdrs[i].p_filesz;
+	}
+	return off;
+}
+EXPORT_SYMBOL_GPL(qcom_mdt_read_image);
+
 static int __qcom_mdt_load(struct device *dev, const struct firmware *fw,
 			   const char *fw_name, void *mem_region,
 			   phys_addr_t mem_phys, size_t mem_size,
