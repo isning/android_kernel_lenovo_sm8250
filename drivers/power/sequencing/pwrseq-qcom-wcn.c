@@ -143,6 +143,7 @@ static int pwrseq_qcom_wcn_bt_disable(struct pwrseq_device *pwrseq)
 	struct pwrseq_qcom_wcn_ctx *ctx = pwrseq_device_get_drvdata(pwrseq);
 
 	gpiod_set_value_cansleep(ctx->bt_gpio, 0);
+	ctx->last_gpio_enable_jf = jiffies;
 
 	return 0;
 }
@@ -177,6 +178,7 @@ static int pwrseq_qcom_wcn_wlan_disable(struct pwrseq_device *pwrseq)
 	struct pwrseq_qcom_wcn_ctx *ctx = pwrseq_device_get_drvdata(pwrseq);
 
 	gpiod_set_value_cansleep(ctx->wlan_gpio, 0);
+	ctx->last_gpio_enable_jf = jiffies;
 
 	return 0;
 }

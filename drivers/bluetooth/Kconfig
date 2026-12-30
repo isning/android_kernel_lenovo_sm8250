@@ -511,4 +511,8 @@ config BT_INTEL_PCIE
 
 	  Say Y here to compiler support for Intel Bluetooth PCIe device into
 	  the kernel or say M to compile it as module (btintel_pcie)
+config BT_QCA6390_QUIRK
+	tristate "Lenovo QCA6390 LE Ext-Scan Quirk"
+	depends on BT
+
 endmenu
