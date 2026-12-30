@@ -6,6 +6,7 @@
 #include <linux/clk-provider.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
@@ -551,7 +552,18 @@ static const struct freq_tbl ftbl_disp_cc_mdss_mdp_clk_src[] = {
 	F(300000000, P_DISP_CC_PLL1_OUT_MAIN, 2, 0, 0),
 	F(345000000, P_DISP_CC_PLL0_OUT_MAIN, 4, 0, 0),
 	F(460000000, P_DISP_CC_PLL0_OUT_MAIN, 3, 0, 0),
+	F(552000000, P_DISP_CC_PLL0_OUT_MAIN, 2.5, 0, 0),
+	F(600000000, P_DISP_CC_PLL1_OUT_MAIN, 1, 0, 0),
+	F(690000000, P_DISP_CC_PLL0_OUT_MAIN, 2, 0, 0),
 	{ }
+};
+
+static struct clk_init_data disp_cc_mdss_mdp_clk_src_init = {
+	.name = "disp_cc_mdss_mdp_clk_src",
+	.parent_data = disp_cc_parent_data_5,
+	.num_parents = ARRAY_SIZE(disp_cc_parent_data_5),
+	.flags = CLK_SET_RATE_PARENT,
+	.ops = &clk_rcg2_shared_ops,
 };
 
 static struct clk_rcg2 disp_cc_mdss_mdp_clk_src = {
@@ -560,13 +572,7 @@ static struct clk_rcg2 disp_cc_mdss_mdp_clk_src = {
 	.hid_width = 5,
 	.parent_map = disp_cc_parent_map_5,
 	.freq_tbl = ftbl_disp_cc_mdss_mdp_clk_src,
-	.clkr.hw.init = &(const struct clk_init_data) {
-		.name = "disp_cc_mdss_mdp_clk_src",
-		.parent_data = disp_cc_parent_data_5,
-		.num_parents = ARRAY_SIZE(disp_cc_parent_data_5),
-		.flags = CLK_SET_RATE_PARENT,
-		.ops = &clk_rcg2_shared_ops,
-	},
+	.clkr.hw.init = &disp_cc_mdss_mdp_clk_src_init,
 };
 
 static struct clk_rcg2 disp_cc_mdss_pclk0_clk_src = {
@@ -1257,6 +1263,11 @@ static int disp_cc_sm8250_probe(struct platform_device *pdev)
 	struct regmap *regmap;
 	int ret;
 
+	/* Keep bootloader DSI clocks enabled until DRM binds */
+	if (of_machine_is_compatible("lenovo,j716f"))
+		disp_cc_mdss_mdp_clk_src_init.ops =
+			&clk_rcg2_shared_no_init_park_ops;
+
 	ret = devm_pm_runtime_enable(&pdev->dev);
 	if (ret)
 		return ret;
@@ -1374,6 +1385,23 @@ static int disp_cc_sm8250_probe(struct platform_device *pdev)
 	/* Keep some clocks always-on */
 	qcom_branch_set_clk_en(regmap, 0x605c); /* DISP_CC_XO_CLK */
 
+	for (size_t i = 0; i < ARRAY_SIZE(disp_cc_sm8250_clocks); i++) {
+		struct clk_regmap *rclkr = disp_cc_sm8250_clocks[i];
+		struct clk_init_data *init;
+
+		if (!rclkr || !rclkr->hw.init)
+			continue;
+
+		init = devm_kmemdup(&pdev->dev, rclkr->hw.init, sizeof(*init),
+				    GFP_KERNEL);
+		if (!init) {
+			pm_runtime_put(&pdev->dev);
+			return -ENOMEM;
+		}
+		init->flags |= CLK_DONT_HOLD_STATE;
+		rclkr->hw.init = init;
+	}
+
 	ret = qcom_cc_really_probe(&pdev->dev, &disp_cc_sm8250_desc, regmap);
 
 	pm_runtime_put(&pdev->dev);
@@ -1386,6 +1414,7 @@ static struct platform_driver disp_cc_sm8250_driver = {
 	.driver = {
 		.name = "disp_cc-sm8250",
 		.of_match_table = disp_cc_sm8250_match_table,
+		.sync_state = clk_sync_state,
 	},
 };
 
