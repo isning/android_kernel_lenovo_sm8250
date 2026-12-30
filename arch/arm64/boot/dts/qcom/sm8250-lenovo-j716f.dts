@@ -1,0 +1,2158 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Copyright (c) 2025, David Wronek <david@mainlining.org>
+ */
+
+/dts-v1/;
+
+#include <dt-bindings/arm/qcom,ids.h>
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interconnect/qcom,icc.h>
+#include <dt-bindings/sound/qcom,q6afe.h>
+#include <dt-bindings/sound/qcom,q6asm.h>
+#include <dt-bindings/clock/qcom,camcc-sm8250.h>
+#include <dt-bindings/phy/phy.h>
+#include <dt-bindings/regulator/qcom,rpmh-regulator.h>
+#include <dt-bindings/usb/pd.h>
+#include "sm8250.dtsi"
+#include "pm8009.dtsi"
+#include "pm8150.dtsi"
+#include "pm8150b.dtsi"
+#include "pm8150l.dtsi"
+
+/ {
+	model = "Lenovo Xiaoxin Pad Pro 2021";
+	compatible = "lenovo,j716f", "qcom,sm8250";
+	chassis-type = "tablet";
+
+	/* required for bootloader to select correct board */
+	qcom,msm-id = <QCOM_ID_SM8250 0x20001>; /* SM8250 v2.1 */
+	qcom,board-id = <0x2010008 0>;
+
+	aliases {
+		mmc0 = &sdhc_2;
+		serial0 = &uart6;
+	};
+
+	firmware {
+		android {
+			compatible = "android,firmware";
+			boot_devices = "soc@0/1d84000.ufshc,soc@0/8804000.mmc";
+			fstab_suffix = "j716f";
+			hardware = "j716f";
+		};
+	};
+
+	vdd_5v_boost: regulator-5v-boost {
+		/* Type-C OTG VBUS 5V boost enable (PM8150B GPIO 2) */
+		compatible = "regulator-fixed";
+		regulator-name = "vdd_5v_boost";
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+		vin-supply = <&vph_pwr>;
+		gpio = <&pm8150b_gpios 2 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <2000>;
+	};
+
+	vdd_hap_boost: regulator-haptics-boost {
+		/* External haptics VDD boost enable (PM8150B GPIO 5) */
+		compatible = "regulator-fixed";
+		regulator-name = "vdd_hap_boost";
+		gpio = <&pm8150b_gpios 5 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <1000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&haptics_boost_default>;
+	};
+
+	vdd_tof: regulator-vdd-tof {
+		compatible = "regulator-fixed";
+		regulator-name = "vdd_tof";
+		regulator-min-microvolt = <3600000>;
+		regulator-max-microvolt = <3600000>;
+		gpio = <&pm8009_gpios 1 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <1000>;
+		/* Driven directly by SLPI SSC QUP I2C (tmf8801); keep alive across regulator_late_cleanup */
+		regulator-boot-on;
+		regulator-always-on;
+	};
+
+	vdd_sdc2: regulator-vdd-sdc2 {
+		compatible = "regulator-fixed";
+		regulator-name = "vdd_sdc2";
+		regulator-min-microvolt = <2950000>;
+		regulator-max-microvolt = <2950000>;
+		vin-supply = <&vreg_l9c_2p9>;
+
+		gpio = <&tlmm 116 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <2000>;
+		off-on-delay-us = <50000>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&sdc2_gate>;
+	};
+
+	hall_sensor: hall-sensor {
+		/* ROHM BU52053NVX magnetic folio Hall sensor */
+		compatible = "lenovo,hall-switch";
+		gpios = <&tlmm 121 GPIO_ACTIVE_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&hall_int_default>;
+		vddio-supply = <&vreg_s4a_1p8>;
+		wakeup-source;
+	};
+
+	battery: battery {
+		compatible = "simple-battery";
+		device-chemistry = "lithium-ion-polymer";
+		voltage-min-design-microvolt = <3400000>;
+		voltage-max-design-microvolt = <4400000>;
+		constant-charge-voltage-max-microvolt = <4380000>;
+		constant-charge-current-max-microamp = <4200000>;
+		energy-full-design-microwatt-hours = <33140000>;
+		charge-full-design-microamp-hours = <8600000>;
+	};
+
+	goodix_fp: fingerprint {
+		compatible = "goodix,gf3626";
+
+		interrupt-parent = <&tlmm>;
+		interrupts = <23 IRQ_TYPE_EDGE_RISING>;
+
+		reset-gpios = <&tlmm 22 GPIO_ACTIVE_LOW>;
+		enable-gpios = <&tlmm 100 GPIO_ACTIVE_HIGH>;
+		vdd-supply = <&vreg_l10d_3p0>;
+		firmware-name = "goodixfp";
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&fp_irq_active &fp_reset_active &fp_envdd_active>;
+		status = "okay";
+	};
+
+	gpio-keys {
+		compatible = "gpio-keys";
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&volume_up_n>;
+
+		key-vol-up {
+			label = "Volume Up";
+			linux,code = <KEY_VOLUMEUP>;
+			gpios = <&pm8150_gpios 6 GPIO_ACTIVE_LOW>;
+			debounce-interval = <15>;
+			linux,can-disable;
+			wakeup-source;
+		};
+	};
+
+	reserved-memory {
+		removed_mem: memory@80b00000 {
+			reg = <0x0 0x80b00000 0x0 0x5700000>;
+			no-map;
+		};
+
+		cont_splash_mem: framebuffer@9c000000 {
+			reg = <0x0 0x9c000000 0x0 0x2300000>;
+			no-map;
+			iommu-addresses = <&mdss 0x0 0x9c000000 0x0 0x2300000>;
+		};
+
+		ramoops@1ff800000 {
+			compatible = "ramoops";
+			reg = <0x1 0xff800000 0x0 0x800000>;
+			record-size = <0x20000>;
+			console-size = <0x200000>;
+			no-map;
+		};
+	};
+
+	vph_pwr: regulator-vph-pwr {
+		compatible = "regulator-fixed";
+
+		regulator-name = "vph_pwr";
+		regulator-min-microvolt = <3700000>;
+		regulator-max-microvolt = <3700000>;
+		regulator-always-on;
+		regulator-boot-on;
+	};
+
+	/* S6c is really ebi.lvl but it's there for supply map completeness sake. */
+	vreg_s6c_0p88: regulator-smpc6 {
+		compatible = "regulator-fixed";
+
+		regulator-name = "vreg_s6c_0p88";
+		regulator-min-microvolt = <880000>;
+		regulator-max-microvolt = <880000>;
+		regulator-always-on;
+
+		vin-supply = <&vph_pwr>;
+	};
+
+	/* GPIO-gated 5.5V panel AVDD boost rail */
+	panel_avdd: regulator-panel-avdd {
+		compatible = "regulator-fixed";
+
+		regulator-name = "display_panel_avdd";
+		regulator-min-microvolt = <5500000>;
+		regulator-max-microvolt = <5500000>;
+		regulator-enable-ramp-delay = <233>;
+		regulator-boot-on;
+
+		gpio = <&tlmm 61 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+
+		vin-supply = <&vph_pwr>;
+	};
+
+	qca6390-pmu {
+		compatible = "qcom,qca6390-pmu";
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&bt_en>, <&wlan_en>;
+
+		vddaon-supply = <&vreg_s6a_0p6>;
+		vddpmu-supply = <&vreg_s2f_0p5>;
+		vddrfa0p95-supply = <&vreg_s6a_0p6>;
+		vddrfa1p3-supply = <&vreg_s8c_1p2>;
+		vddrfa1p9-supply = <&vreg_s5a_1p9>;
+		vddpcie1p3-supply = <&vreg_s8c_1p2>;
+		vddpcie1p9-supply = <&vreg_s5a_1p9>;
+		vddio-supply = <&vreg_s4a_1p8>;
+
+		wlan-enable-gpios = <&tlmm 20 GPIO_ACTIVE_HIGH>;
+		bt-enable-gpios = <&tlmm 21 GPIO_ACTIVE_HIGH>;
+
+		regulators {
+			vreg_pmu_rfa_cmn: ldo0 {
+				regulator-name = "vreg_pmu_rfa_cmn";
+			};
+
+			vreg_pmu_aon_0p59: ldo1 {
+				regulator-name = "vreg_pmu_aon_0p59";
+			};
+
+			vreg_pmu_wlcx_0p8: ldo2 {
+				regulator-name = "vreg_pmu_wlcx_0p8";
+			};
+
+			vreg_pmu_wlmx_0p85: ldo3 {
+				regulator-name = "vreg_pmu_wlmx_0p85";
+			};
+
+			vreg_pmu_btcmx_0p85: ldo4 {
+				regulator-name = "vreg_pmu_btcmx_0p85";
+			};
+
+			vreg_pmu_rfa_0p8: ldo5 {
+				regulator-name = "vreg_pmu_rfa_0p8";
+			};
+
+			vreg_pmu_rfa_1p2: ldo6 {
+				regulator-name = "vreg_pmu_rfa_1p2";
+			};
+
+			vreg_pmu_rfa_1p7: ldo7 {
+				regulator-name = "vreg_pmu_rfa_1p7";
+			};
+
+			vreg_pmu_pcie_0p9: ldo8 {
+				regulator-name = "vreg_pmu_pcie_0p9";
+			};
+
+			vreg_pmu_pcie_1p8: ldo9 {
+				regulator-name = "vreg_pmu_pcie_1p8";
+			};
+		};
+	};
+};
+
+&adsp {
+	firmware-name = "qcom/sm8250/LENOVO/J716F/adsp.mbn";
+	status = "okay";
+};
+
+&apps_rsc {
+	regulators-0 {
+		compatible = "qcom,pm8150-rpmh-regulators";
+		qcom,pmic-id = "a";
+
+		vdd-s1-supply = <&vph_pwr>;
+		vdd-s2-supply = <&vph_pwr>;
+		vdd-s3-supply = <&vph_pwr>;
+		vdd-s4-supply = <&vph_pwr>;
+		vdd-s5-supply = <&vph_pwr>;
+		vdd-s6-supply = <&vph_pwr>;
+		vdd-s7-supply = <&vph_pwr>;
+		vdd-s8-supply = <&vph_pwr>;
+		vdd-s9-supply = <&vph_pwr>;
+		vdd-s10-supply = <&vph_pwr>;
+		vdd-l1-l8-l11-supply = <&vreg_s6c_0p88>;
+		vdd-l2-l10-supply = <&vreg_bob>;
+		vdd-l3-l4-l5-l18-supply = <&vreg_s6a_0p6>;
+		vdd-l6-l9-supply = <&vreg_s8c_1p2>;
+		vdd-l7-l12-l14-l15-supply = <&vreg_s5a_1p9>;
+		vdd-l13-l16-l17-supply = <&vreg_bob>;
+
+		/* (S1+S2+S3) - cx.lvl (ARC) */
+
+		vreg_s4a_1p8: smps4 {
+			regulator-name = "vreg_s4a_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1920000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-allow-set-load;
+			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
+						   RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_s5a_1p9: smps5 {
+			regulator-name = "vreg_s5a_1p9";
+			regulator-min-microvolt = <1900000>;
+			regulator-max-microvolt = <2040000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_s6a_0p6: smps6 {
+			regulator-name = "vreg_s6a_0p6";
+			regulator-min-microvolt = <600000>;
+			regulator-max-microvolt = <1128000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l2a_3p1: ldo2 {
+			regulator-name = "vreg_l2a_3p1";
+			regulator-min-microvolt = <3072000>;
+			regulator-max-microvolt = <3072000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* L3 is unused, L4 - lmx.lvl (ARC) */
+
+		vreg_l5a_0p88: ldo5 {
+			regulator-name = "vreg_l5a_0p88";
+			regulator-min-microvolt = <880000>;
+			regulator-max-microvolt = <880000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l6a_1p2: ldo6 {
+			regulator-name = "vreg_l6a_1p2";
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1200000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-allow-set-load;
+			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
+						   RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* L7 is unused. */
+
+		vreg_l9a_1p2: ldo9 {
+			regulator-name = "vreg_l9a_1p2";
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1200000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* L10 is unused, L11 - lcx.lvl (ARC) */
+
+		vreg_l12a_1p8: ldo12 {
+			regulator-name = "vreg_l12a_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l13a_3p0: ldo13 {
+			regulator-name = "vreg_l13a_3p0";
+			/* Keep touch AVDD active so 13-005d does not clamp I2C13 SDA low */
+			regulator-always-on;
+			regulator-min-microvolt = <3008000>;
+			regulator-max-microvolt = <3008000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l14a_1p88: ldo14 {
+			regulator-name = "vreg_l14a_1p88";
+			regulator-min-microvolt = <1880000>;
+			regulator-max-microvolt = <1880000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* L15 is unused. */
+
+		vreg_l16a_3p3: ldo16 {
+			regulator-name = "vreg_l16a_3p3";
+			regulator-min-microvolt = <3024000>;
+			regulator-max-microvolt = <3304000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l17a_2p5: ldo17 {
+			regulator-name = "vreg_l17a_2p5";
+			regulator-min-microvolt = <2496000>;
+			regulator-max-microvolt = <3008000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-allow-set-load;
+			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
+						   RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l18a_0p9: ldo18 {
+			regulator-name = "vreg_l18a_0p9";
+			regulator-min-microvolt = <800000>;
+			regulator-max-microvolt = <920000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+	};
+
+	/*
+	 * Remaining regulators that are not yet supported:
+	 * OLEDB: 4925000-8100000
+	 * ab: 4600000-6100000
+	 * ibb: 800000-5400000
+	 */
+
+	regulators-1 {
+		compatible = "qcom,pm8150l-rpmh-regulators";
+		qcom,pmic-id = "c";
+
+		vdd-s1-supply = <&vph_pwr>;
+		vdd-s2-supply = <&vph_pwr>;
+		vdd-s3-supply = <&vph_pwr>;
+		vdd-s4-supply = <&vph_pwr>;
+		vdd-s5-supply = <&vph_pwr>;
+		vdd-s6-supply = <&vph_pwr>;
+		vdd-s7-supply = <&vph_pwr>;
+		vdd-s8-supply = <&vph_pwr>;
+		vdd-l1-l8-supply = <&vreg_s4a_1p8>;
+		vdd-l2-l3-supply = <&vreg_s8c_1p2>;
+		vdd-l4-l5-l6-supply = <&vreg_bob>;
+		vdd-l7-l11-supply = <&vreg_bob>;
+		vdd-l9-l10-supply = <&vreg_bob>;
+		vdd-bob-supply = <&vph_pwr>;
+
+		vreg_bob: bob {
+			regulator-name = "vreg_bob";
+			regulator-min-microvolt = <3008000>;
+			regulator-max-microvolt = <3960000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_AUTO>;
+		};
+
+		/*
+		 * S1-S6 are ARCs:
+		 * (S1+S2) - gfx.lvl,
+		 * S3 - mx.lvl,
+		 * (S4+S5) - mmcx.lvl,
+		 * S6 - ebi.lvl
+		 */
+
+		vreg_s7c_0p35: smps7 {
+			regulator-name = "vreg_s7c_0p35";
+			regulator-min-microvolt = <348000>;
+			regulator-max-microvolt = <1000000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_s8c_1p2: smps8 {
+			regulator-name = "vreg_s8c_1p2";
+			regulator-min-microvolt = <1350000>;
+			regulator-max-microvolt = <1400000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l1c_1p8: ldo1 {
+			regulator-name = "vreg_l1c_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* L2 is unused. */
+
+		vreg_l3c_0p8: ldo3 {
+			regulator-name = "vreg_l3c_0p8";
+			regulator-min-microvolt = <800000>;
+			regulator-max-microvolt = <1200000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* L4 is unused. */
+
+		vreg_l5c_1p8: ldo5 {
+			regulator-name = "vreg_l5c_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <2800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l6c_2p9: ldo6 {
+			regulator-name = "vreg_l6c_2p9";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <2960000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-allow-set-load;
+			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
+						   RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l7c_2p85: ldo7 {
+			regulator-name = "vreg_l7c_2p85";
+			regulator-min-microvolt = <2856000>;
+			regulator-max-microvolt = <3104000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l8c_1p8: ldo8 {
+			regulator-name = "vreg_l8c_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l9c_2p9: ldo9 {
+			regulator-name = "vreg_l9c_2p9";
+			regulator-min-microvolt = <2952000>;
+			regulator-max-microvolt = <2960000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-allow-set-load;
+			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
+						   RPMH_REGULATOR_MODE_HPM>;
+			regulator-always-on;
+		};
+
+		vreg_l10c_3p3: ldo10 {
+			regulator-name = "vreg_l10c_3p3";
+			regulator-min-microvolt = <3000000>;
+			regulator-max-microvolt = <3312000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l11c_3p3: ldo11 {
+			regulator-name = "vreg_l11c_3p0";
+			regulator-min-microvolt = <3304000>;
+			regulator-max-microvolt = <3304000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+	};
+
+	/* PM8150A LDO C bank (VPH_PWR input) */
+	regulators-3 {
+		compatible = "qcom,pm8150a-ldoc-rpmh-regulators";
+		qcom,pmic-id = "d";
+
+		vdd-l1-l2-supply = <&vph_pwr>;
+		vdd-l3-supply = <&vph_pwr>;
+		vdd-l4-l5-l6-supply = <&vph_pwr>;
+		vdd-l7-supply = <&vph_pwr>;
+		vdd-l8-supply = <&vph_pwr>;
+		vdd-l9-l10-supply = <&vph_pwr>;
+		vdd-l11-supply = <&vph_pwr>;
+		vdd-l12-supply = <&vph_pwr>;
+
+		vreg_l1d_1p8: ldoc1 {
+			regulator-name = "vreg_l1d_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+		};
+
+		vreg_l10d_3p0: ldoc10 {
+			regulator-name = "vreg_l10d_3p0";
+			regulator-min-microvolt = <3000000>;
+			regulator-max-microvolt = <3312000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+	};
+
+	regulators-2 {
+		compatible = "qcom,pm8009-rpmh-regulators";
+		qcom,pmic-id = "f";
+
+		vdd-s1-supply = <&vph_pwr>;
+		vdd-s2-supply = <&vreg_bob>;
+		vdd-l2-supply = <&vreg_s8c_1p2>;
+		vdd-l5-l6-supply = <&vreg_bob>;
+		vdd-l7-supply = <&vreg_s4a_1p8>;
+
+		vreg_s1f_1p2: smps1 {
+			regulator-name = "vreg_s1f_1p2";
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1200000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_s2f_0p5: smps2 {
+			regulator-name = "vreg_s2f_0p5";
+			regulator-min-microvolt = <950000>;
+			regulator-max-microvolt = <1100000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l1f_1p2: ldo1 {
+			regulator-name = "vreg_l1f_1p2";
+			regulator-min-microvolt = <1104000>;
+			regulator-max-microvolt = <1200000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+				};
+
+		vreg_l2f_1p2: ldo2 {
+			regulator-name = "vreg_l2f_1p1";
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1200000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l3f_1p2: ldo3 {
+			regulator-name = "vreg_l3f_1p2";
+			regulator-min-microvolt = <1056000>;
+			regulator-max-microvolt = <1200000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l4f_1p3: ldo4 {
+			regulator-name = "vreg_l4f_1p3";
+			regulator-min-microvolt = <1096000>;
+			regulator-max-microvolt = <1304000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l5f_2p8: ldo5 {
+			regulator-name = "vreg_l5f_2p85";
+			regulator-min-microvolt = <2800000>;
+			regulator-max-microvolt = <3000000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+				};
+
+		vreg_l6f_2p8: ldo6 {
+			regulator-name = "vreg_l6f_2p8";
+			regulator-min-microvolt = <2800000>;
+			regulator-max-microvolt = <3000000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l7f_1p8: ldo7 {
+			regulator-name = "vreg_l7f_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-always-on;
+				};
+	};
+};
+
+&cdsp {
+	firmware-name = "qcom/sm8250/LENOVO/J716F/cdsp.mbn";
+	status = "okay";
+};
+
+&gmu {
+	status = "okay";
+};
+
+&gpi_dma0 {
+	status = "okay";
+};
+
+&gpi_dma1 {
+	status = "okay";
+};
+
+&gpi_dma2 {
+	status = "okay";
+};
+
+&gpu {
+	interconnects = <&gem_noc MASTER_GRAPHICS_3D QCOM_ICC_TAG_ALWAYS
+			 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ALWAYS>;
+	interconnect-names = "gfx-mem";
+	status = "okay";
+
+	zap-shader {
+		memory-region = <&gpu_mem>;
+		firmware-name = "qcom/sm8250/LENOVO/J716F/a650_zap.mbn";
+	};
+};
+
+&gpu_opp_table {
+	opp-670000000 {
+		opp-peak-kBps = <10944000>;
+		status = "disabled";
+	};
+
+	opp-587000000 {
+		opp-peak-kBps = <8368000>;
+	};
+
+	opp-525000000 {
+		opp-peak-kBps = <7216000>;
+	};
+
+	opp-490000000 {
+		opp-peak-kBps = <6220000>;
+	};
+
+	opp-441600000 {
+		opp-peak-kBps = <5412000>;
+	};
+
+	opp-400000000 {
+		opp-peak-kBps = <4068000>;
+	};
+
+	opp-305000000 {
+		opp-peak-kBps = <3072000>;
+	};
+};
+
+&i2c1 {
+	clock-frequency = <1000000>;
+	status = "okay";
+
+	touchpad@60 {
+		compatible = "hid-over-i2c";
+		reg = <0x60>;
+		wakeup-source;
+
+		vdd-supply = <&vreg_l16a_3p3>;
+		vddl-supply = <&vreg_l8c_1p8>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&tp_int_default>;
+
+		/* Elan 04F3:3164 clickpad */
+		interrupt-parent = <&tlmm>;
+		interrupts = <14 IRQ_TYPE_LEVEL_LOW>;
+
+		hid-descr-addr = <0x01>;
+		post-power-on-delay-ms = <100>;
+	};
+};
+
+&i2c3 {
+	clock-frequency = <400000>;
+	status = "okay";
+
+	fuel-gauge@55 {
+		compatible = "ti,bq27541";
+		reg = <0x55>;
+	};
+};
+
+&i2c4 {
+	clock-frequency = <400000>;
+	status = "okay";
+
+	nb7vpq904m: redriver@19 {
+		compatible = "onnn,nb7vpq904m";
+		reg = <0x19>;
+		vcc-supply = <&vreg_l16a_3p3>;
+		retimer-switch;
+		orientation-switch;
+
+		/* [USB CH_A..D, DP CH_A..D] HBR3 equalization */
+		eq = /bits/ 8 <0x04 0x04 0x04 0x04 0x04 0x06 0x06 0x04>;
+		flat-gain = /bits/ 8 <0x03 0x01 0x01 0x03 0x00 0x03 0x03 0x00>;
+		output-comp = /bits/ 8 <0x03 0x03 0x03 0x03 0x03 0x03 0x03 0x03>;
+		loss-match = /bits/ 8 <0x01 0x03 0x03 0x01 0x03 0x03 0x03 0x03>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			port@0 { reg = <0>; redriver_usb_con_ss: endpoint { remote-endpoint = <&typec_con_ss>; }; };
+			port@1 { reg = <1>; redriver_phy_con_ss: endpoint { remote-endpoint = <&usb_1_qmpphy_out>; data-lanes = <0 1 2 3>; }; };
+		};
+	};
+
+	/* Quad Cirrus Logic CS35L41 speaker amplifiers */
+	spk_amp1: speaker@40 {
+		compatible = "cirrus,cs35l41";
+		reg = <0x40>;
+		#sound-dai-cells = <1>;
+
+		interrupt-parent = <&tlmm>;
+		interrupts = <67 IRQ_TYPE_LEVEL_LOW>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+		interrupt-names = "cs35l41_1_irq";
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&spk1_irq_default &spk_reset_default>;
+
+		reset-gpios = <&tlmm 131 GPIO_ACTIVE_HIGH>;
+
+		VA-supply = <&vreg_l16a_3p3>;
+		VP-supply = <&vph_pwr>;
+
+		cirrus,boost-type = <0>;
+		cirrus,boost-peak-milliamp = <3500>;
+		cirrus,boost-ind-nanohenry = <1000>;
+		cirrus,boost-cap-microfarad = <15>;
+		cirrus,asp-sdout-hiz = <3>;
+		cirrus,gpio2-src-select = <4>;
+		cirrus,gpio2-output-enable;
+		cirrus,subsystem-id = "j716f";
+	};
+
+	spk_amp2: speaker@41 {
+		compatible = "cirrus,cs35l41";
+		reg = <0x41>;
+		#sound-dai-cells = <1>;
+		sound-name-prefix = "SPK2";
+
+		interrupt-parent = <&tlmm>;
+		interrupts = <113 IRQ_TYPE_LEVEL_LOW>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+		interrupt-names = "cs35l41_2_irq";
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&spk2_irq_default>;
+
+		reset-gpios = <&tlmm 131 GPIO_ACTIVE_HIGH>;
+
+		VA-supply = <&vreg_l16a_3p3>;
+		VP-supply = <&vph_pwr>;
+
+		cirrus,boost-type = <0>;
+		cirrus,boost-peak-milliamp = <3500>;
+		cirrus,boost-ind-nanohenry = <1000>;
+		cirrus,boost-cap-microfarad = <15>;
+		cirrus,asp-sdout-hiz = <3>;
+		cirrus,gpio2-src-select = <4>;
+		cirrus,gpio2-output-enable;
+		cirrus,subsystem-id = "j716f";
+	};
+
+	spk_amp3: speaker@42 {
+		compatible = "cirrus,cs35l41";
+		reg = <0x42>;
+		#sound-dai-cells = <1>;
+		sound-name-prefix = "SPK3";
+
+		interrupt-parent = <&tlmm>;
+		interrupts = <126 IRQ_TYPE_LEVEL_LOW>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+		interrupt-names = "cs35l41_3_irq";
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&spk3_irq_default>;
+
+		reset-gpios = <&tlmm 131 GPIO_ACTIVE_HIGH>;
+
+		VA-supply = <&vreg_l16a_3p3>;
+		VP-supply = <&vph_pwr>;
+
+		cirrus,boost-type = <0>;
+		cirrus,boost-peak-milliamp = <3500>;
+		cirrus,boost-ind-nanohenry = <1000>;
+		cirrus,boost-cap-microfarad = <15>;
+		cirrus,asp-sdout-hiz = <3>;
+		cirrus,gpio2-src-select = <4>;
+		cirrus,gpio2-output-enable;
+		cirrus,subsystem-id = "j716f";
+	};
+
+	spk_amp4: speaker@43 {
+		compatible = "cirrus,cs35l41";
+		reg = <0x43>;
+		#sound-dai-cells = <1>;
+		sound-name-prefix = "SPK4";
+
+		interrupt-parent = <&tlmm>;
+		interrupts = <68 IRQ_TYPE_LEVEL_LOW>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+		interrupt-names = "cs35l41_4_irq";
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&spk4_irq_default>;
+
+		reset-gpios = <&tlmm 131 GPIO_ACTIVE_HIGH>;
+
+		VA-supply = <&vreg_l16a_3p3>;
+		VP-supply = <&vph_pwr>;
+
+		cirrus,boost-type = <0>;
+		cirrus,boost-peak-milliamp = <3500>;
+		cirrus,boost-ind-nanohenry = <1000>;
+		cirrus,boost-cap-microfarad = <15>;
+		cirrus,asp-sdout-hiz = <3>;
+		cirrus,gpio2-src-select = <4>;
+		cirrus,gpio2-output-enable;
+		cirrus,subsystem-id = "j716f";
+	};
+
+	keyboard@61 {
+		compatible = "hid-over-i2c";
+		reg = <0x61>;
+		/* Keep the keyboard powered and arm its GPIO IRQ during suspend. */
+		wakeup-source;
+
+		vdd-supply = <&vreg_l16a_3p3>;
+		vddl-supply = <&vreg_l8c_1p8>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&kbd_int_default>;
+
+		interrupt-parent = <&tlmm>;
+		interrupts = <11 IRQ_TYPE_LEVEL_LOW>;
+
+		hid-descr-addr = <0x1>;
+		post-power-on-delay-ms = <100>;
+	};
+};
+
+/* Internal pull-ups required on touchscreen I2C13 lines (GPIO 36/37) */
+&qup_i2c13_default {
+	bias-pull-up;
+};
+
+&i2c13 {
+
+	/* Standard-mode 100 kHz bus rate for the touchscreen FPC */
+	clock-frequency = <100000>;
+	status = "okay";
+
+	touchscreen@5d {
+		/* Goodix GT7385P (16-bit GT1x/GT738x register protocol) */
+		compatible = "goodix,gt738x";
+		reg = <0x5d>;
+
+		interrupt-parent = <&tlmm>;
+
+		interrupts = <39 IRQ_TYPE_EDGE_FALLING>;
+
+		/* Keep ACTIVE_HIGH so reset address strapping drives INT low for 0x5d */
+		irq-gpios = <&tlmm 39 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&tlmm 38 GPIO_ACTIVE_HIGH>;
+
+		goodix,config-name = "j716f_cfg.bin";
+
+		/* AVDD28 = 3.0V analog, VDDIO = 1.88V I/O, avdd/vdd = 1.8V core (ldoc1) */
+		avdd-supply = <&vreg_l1d_1p8>;
+		vddio-supply = <&vreg_l14a_1p88>;
+		vdd-supply = <&vreg_l1d_1p8>;
+		AVDD28-supply = <&vreg_l13a_3p0>;
+		VDDIO-supply = <&vreg_l14a_1p88>;
+
+		pinctrl-names = "default", "sleep";
+		pinctrl-0 = <&ts_int_active &ts_reset_active>;
+		pinctrl-1 = <&ts_int_suspend &ts_reset_suspend>;
+
+		touchscreen-size-x = <2560>;
+		touchscreen-size-y = <1600>;
+	};
+
+};
+
+&i2c15 {
+	clock-frequency = <400000>;
+	status = "okay";
+
+	smb1390: charger@10 {
+		compatible = "qcom,smb1390";
+		reg = <0x10>;
+		qcom,min-ilim-ua = <1000000>;
+		power-supplies = <&pm8150b_charger>;
+	};
+	fsa4480: audio-switch@43 {
+		compatible = "fcs,fsa4480";
+		reg = <0x43>;
+		vcc-supply = <&vreg_l16a_3p3>;
+		vio-supply = <&vreg_l8c_1p8>;
+		orientation-switch;
+		mode-switch;
+
+		port {
+			fsa4480_sbu_in: endpoint {
+				remote-endpoint = <&typec_con_sbu>;
+			};
+		};
+	};
+	hl6111r: charger@25 {
+		compatible = "halo,hl6111r";
+		reg = <0x25>;
+	};
+
+	/* Unpopulated on TB-J716F */
+	rtc6226: fm-radio@64 {
+		compatible = "richwave,rtc6226";
+		reg = <0x64>;
+		status = "disabled";
+	};
+
+	/* 4-channel microphone ADC */
+	es7210: audio-adc@40 {
+		compatible = "everest,es7210";
+		reg = <0x40>;
+
+		vd-supply = <&vreg_l16a_3p3>;
+		vp-supply = <&vreg_l8c_1p8>;
+
+		#sound-dai-cells = <0>;
+	};
+};
+
+&camcc {
+	status = "okay";
+};
+
+&cci0 {
+	status = "okay";
+};
+
+&cci1 {
+	status = "okay";
+};
+
+&camss {
+	vdda-phy-supply = <&vreg_l5a_0p88>;
+	vdda-pll-supply = <&vreg_l9a_1p2>;
+	status = "okay";
+
+	ports {
+		/* csiphy0 (4 lanes) - OV13B10 rear main */
+		port@0 {
+			reg = <0>;
+
+			camss_csiphy0_in: endpoint {
+				data-lanes = <0 1 2 3>;
+				remote-endpoint = <&ov13b10_ep>;
+			};
+		};
+
+		port@1 {
+			reg = <1>;
+			camss_csiphy1_in: endpoint {
+				data-lanes = <0 1 2 3>;
+				remote-endpoint = <&front_ir_ep>;
+			};
+		};
+
+		/* csiphy2 (4 lanes) - S5K4H7 RGB front */
+		port@2 {
+			reg = <2>;
+
+			camss_csiphy2_in: endpoint {
+				data-lanes = <0 1 2 3>;
+				remote-endpoint = <&front1_ep>;
+			};
+		};
+
+		/* csiphy3 (2 lanes) - GC5035 rear secondary */
+		port@3 {
+			reg = <3>;
+
+			camss_csiphy3_in: endpoint {
+				data-lanes = <0 1>;
+				remote-endpoint = <&gc5035_ep>;
+			};
+		};
+	};
+};
+
+&tlmm {
+	cam_mclk0_active: cam-mclk0-active-state {
+		pins = "gpio94";
+		function = "cam_mclk";
+		drive-strength = <16>;
+		bias-disable;
+	};
+
+	cam_rear_reset_active: cam-rear-reset-active-state {
+		pins = "gpio93";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	cam_rear_reset_suspend: cam-rear-reset-suspend-state {
+		pins = "gpio93";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	/* Front sensors: MCLK1 = gpio95 / RESET1 = gpio92 (csiphy1),
+	 * MCLK2 = gpio96 / RESET2 = gpio78 (csiphy2). */
+	cam_mclk1_active: cam-mclk1-active-state {
+		pins = "gpio95";
+		function = "cam_mclk";
+		drive-strength = <16>;
+		bias-disable;
+	};
+
+	cam_front1_reset_active: cam-front1-reset-active-state {
+		pins = "gpio92";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	cam_mclk2_active: cam-mclk2-active-state {
+		pins = "gpio96";
+		function = "cam_mclk";
+		drive-strength = <16>;
+		bias-disable;
+	};
+
+	cam_front1_reset_suspend: cam-front1-reset-suspend-state {
+		pins = "gpio92";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	cam_front2_reset_suspend: cam-front2-reset-suspend-state {
+		pins = "gpio78";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	cam_front2_reset_active: cam-front2-reset-active-state {
+		pins = "gpio78";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	/* GC5035 rear secondary: MCLK3 = gpio97, RESET3 = gpio109 */
+	cam_mclk3_active: cam-mclk3-active-state {
+		pins = "gpio97";
+		function = "cam_mclk";
+		drive-strength = <16>;
+		bias-disable;
+	};
+
+	cam_rear2_reset_active: cam-rear2-reset-active-state {
+		pins = "gpio109";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	cam_rear2_reset_suspend: cam-rear2-reset-suspend-state {
+		pins = "gpio109";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+};
+
+&cci0_i2c0 {
+	camera@36 {
+		compatible = "ovti,ov13b10";
+		reg = <0x36>;
+		orientation = <1>;
+		rotation = <0>;
+
+		reset-gpios = <&tlmm 93 GPIO_ACTIVE_LOW>;
+		pinctrl-names = "default", "suspend";
+		pinctrl-0 = <&cam_mclk0_active &cam_rear_reset_active>;
+		pinctrl-1 = <&cam_rear_reset_suspend>;
+
+		avdd-supply = <&vreg_l5f_2p8>;
+		dvdd-supply = <&vreg_l1f_1p2>;
+		dovdd-supply = <&vreg_l7f_1p8>;
+		lens-focus = <&ov13b10_vcm>;
+
+		clocks = <&camcc CAM_CC_MCLK0_CLK>;
+		clock-frequency = <19200000>;
+
+		port {
+			ov13b10_ep: endpoint {
+				link-frequencies = /bits/ 64 <560000000>;
+				data-lanes = <1 2 3 4>;
+				remote-endpoint = <&camss_csiphy0_in>;
+			};
+		};
+	};
+
+	ov13b10_vcm: camera-lens@c {
+		compatible = "dongwoon,dw9714";
+		reg = <0x0c>;
+		vcc-supply = <&vreg_l7c_2p85>;
+	};
+};
+
+&cci0_i2c1 {
+	front_ir: camera@2d {
+		compatible = "samsung,s5k4h7-ir", "samsung,s5k4h7";
+		reg = <0x2d>;
+		orientation = <0>;
+		rotation = <0>;
+		reset-gpios = <&tlmm 92 GPIO_ACTIVE_LOW>;
+		pinctrl-names = "default", "suspend";
+		pinctrl-0 = <&cam_mclk1_active &cam_front_ir_reset_active>;
+		pinctrl-1 = <&cam_front_ir_reset_suspend>;
+		clocks = <&camcc CAM_CC_MCLK1_CLK>;
+		clock-frequency = <24000000>;
+		avdd-supply = <&vreg_l5f_2p8>;
+		dvdd-supply = <&vreg_l4f_1p3>;
+		dovdd-supply = <&vreg_l7f_1p8>;
+		port {
+			front_ir_ep: endpoint {
+				link-frequencies = /bits/ 64 <480000000>;
+				data-lanes = <1 2 3 4>;
+				remote-endpoint = <&camss_csiphy1_in>;
+			};
+		};
+	};
+};
+
+/* Rear secondary camera: GalaxyCore GC5035 (2-lane CSI-2 on csiphy3) */
+&cci1_i2c1 {
+	gc5035: camera@3f {
+		compatible = "galaxycore,gc5035";
+		reg = <0x3f>;
+		orientation = <1>;
+		rotation = <0>;
+
+		reset-gpios = <&tlmm 109 GPIO_ACTIVE_LOW>;
+		pinctrl-names = "default", "suspend";
+		pinctrl-0 = <&cam_mclk3_active &cam_rear2_reset_active>;
+		pinctrl-1 = <&cam_rear2_reset_suspend>;
+
+		clocks = <&camcc CAM_CC_MCLK3_CLK>;
+		clock-frequency = <19200000>;
+
+		avdd-supply = <&vreg_l6f_2p8>;
+		dvdd-supply = <&vreg_l2f_1p2>;
+		dovdd-supply = <&vreg_l7f_1p8>;
+
+		port {
+			gc5035_ep: endpoint {
+				link-frequencies = /bits/ 64 <422400000>;
+				data-lanes = <1 2>;
+				remote-endpoint = <&camss_csiphy3_in>;
+			};
+		};
+	};
+};
+
+/* Front RGB camera: Samsung S5K4H7 (4-lane CSI-2 on csiphy2) */
+&cci1_i2c0 {
+	front1: camera@10 {
+		compatible = "samsung,s5k4h7";
+		reg = <0x10>;
+		orientation = <0>;
+		rotation = <0>;
+
+		reset-gpios = <&tlmm 78 GPIO_ACTIVE_LOW>;
+		pinctrl-names = "default", "suspend";
+		pinctrl-0 = <&cam_mclk2_active &cam_front2_reset_active>;
+		pinctrl-1 = <&cam_front2_reset_suspend>;
+
+		clocks = <&camcc CAM_CC_MCLK2_CLK>;
+		clock-frequency = <19200000>;
+
+		avdd-supply = <&vreg_l6f_2p8>;
+		dvdd-supply = <&vreg_l3f_1p2>;
+		dovdd-supply = <&vreg_l7f_1p8>;
+
+		port {
+			front1_ep: endpoint {
+				link-frequencies = /bits/ 64 <480000000>;
+				data-lanes = <1 2 3 4>;
+				remote-endpoint = <&camss_csiphy2_in>;
+			};
+		};
+	};
+};
+
+/* ASM front-end DAIs (one child per PCM) and the MI2S backend DAI. */
+&q6asmdai {
+	dai@0 {
+		reg = <0>;
+	};
+
+	dai@1 {
+		reg = <1>;
+	};
+
+	dai@2 {
+		reg = <2>;
+	};
+};
+
+&q6afedai {
+	/* Primary MI2S uses SD1 for CS35L41 RX and SD0 for ES7210 TX */
+	dai@16 {
+		reg = <PRIMARY_MI2S_RX>;
+		qcom,sd-lines = <1>;
+	};
+
+	dai@17 {
+		reg = <PRIMARY_MI2S_TX>;
+		qcom,sd-lines = <0>;
+	};
+
+	dai@104 {
+		reg = <DISPLAY_PORT_RX>;
+	};
+};
+
+/* Drop output-high on MI2S0 data lines so ES7210 can drive SD0 */
+&pri_mi2s_active {
+	data0-pins {
+		/delete-property/ output-high;
+	};
+
+	data1-pins {
+		/delete-property/ output-high;
+	};
+};
+
+/*
+ * Audio: the four CS35L41 amps hang off the primary MI2S; the ADSP (q6afe)
+ * provides the front-end DAIs. Speakers = MI2S RX -> CS35L41 ASP.
+ */
+&sound {
+	compatible = "qcom,sm8250-sndcard";
+	model = "Lenovo Xiaoxin Pad Pro 2021";
+	pinctrl-names = "default";
+	pinctrl-0 = <&pri_mi2s_active>;
+
+	pin-switches = "SPK2 SPK", "SPK3 SPK", "SPK4 SPK";
+
+	/* External DMIC power and mux GPIOs */
+	qcom,msm-dmic-en-gpio = <&pm8150b_gpios 12 GPIO_ACTIVE_LOW>;
+	qcom,msm-dmic-sel-gpio = <&pm8150b_gpios 1 GPIO_ACTIVE_HIGH>;
+
+	audio-routing =
+		"MM_DL1", "MultiMedia1 Playback",
+		"MM_DL2", "MultiMedia2 Playback",
+		"MultiMedia3 Capture", "MM_UL3",
+		"Primary MI2S Capture", "Capture",
+		"VA DMIC0", "vdd-micb",
+		"VA DMIC1", "vdd-micb",
+		"VA DMIC2", "vdd-micb",
+		"VA DMIC3", "vdd-micb",
+		"MultiMedia3 Capture", "MM_UL3",
+		"MultiMedia1 Capture", "MM_UL1",
+		"PRI_MI2S_TX", "Capture";
+
+	mm1-dai-link {
+		link-name = "MultiMedia1";
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA1>;
+		};
+	};
+
+	mm2-dai-link {
+		link-name = "MultiMedia2";
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA2>;
+		};
+	};
+
+	pri-mi2s-dai-link {
+		link-name = "Primary MI2S Playback";
+		cpu {
+			sound-dai = <&q6afedai PRIMARY_MI2S_RX>;
+		};
+
+		platform {
+			sound-dai = <&q6routing>;
+		};
+
+		codec {
+			sound-dai = <&spk_amp1 0>, <&spk_amp2 0>,
+				    <&spk_amp3 0>, <&spk_amp4 0>;
+		};
+	};
+
+	mm3-dai-link {
+		link-name = "MultiMedia3";
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA3>;
+		};
+	};
+
+	tx-dai-link {
+		link-name = "TX Capture";
+		cpu {
+			sound-dai = <&q6afedai TX_CODEC_DMA_TX_3>;
+		};
+
+		platform {
+			sound-dai = <&q6routing>;
+		};
+
+		codec {
+			sound-dai = <&txmacro 0>;
+		};
+	};
+
+	va-dai-link {
+		link-name = "VA Capture";
+		cpu {
+			sound-dai = <&q6afedai VA_CODEC_DMA_TX_0>;
+		};
+
+		platform {
+			sound-dai = <&q6routing>;
+		};
+
+		codec {
+			sound-dai = <&vamacro 0>;
+		};
+	};
+
+	pri-mi2s-cap-dai-link {
+		link-name = "Primary MI2S Capture";
+		cpu {
+			sound-dai = <&q6afedai PRIMARY_MI2S_TX>;
+		};
+
+		platform {
+			sound-dai = <&q6routing>;
+		};
+
+		codec {
+			sound-dai = <&es7210>;
+		};
+	};
+
+	displayport-rx-dai-link {
+		link-name = "DisplayPort Playback";
+		cpu {
+			sound-dai = <&q6afedai DISPLAY_PORT_RX>;
+		};
+
+		platform {
+			sound-dai = <&q6routing>;
+		};
+
+		codec {
+			sound-dai = <&mdss_dp>;
+		};
+	};
+};
+
+&vamacro {
+	clocks = <&q6afecc LPASS_CLK_ID_VA_CORE_MCLK LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
+		 <&q6afecc LPASS_CLK_ID_VA_CORE_2X_MCLK LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
+		 <&q6afecc LPASS_HW_MACRO_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
+		 <&q6afecc LPASS_HW_DCODEC_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>;
+	clock-names = "mclk", "mclk2x", "macro", "dcodec";
+	pinctrl-0 = <&dmic1_active &dmic2_active &dmic3_active>;
+	pinctrl-names = "default";
+	vdd-micb-supply = <&vreg_s4a_1p8>;
+	va-vdd-micb-supply = <&vreg_s4a_1p8>;
+	qcom,va-vdd-micb-voltage = <1800000>;
+	qcom,va-vdd-micb-current = <100000>;
+	qcom,dmic-sample-rate = <2400000>;
+	status = "okay";
+};
+
+&lpass_tlmm {
+	/* LPASS LPI DMIC1 (gpio6/7), DMIC2 (gpio8/9), and DMIC3 (gpio12/13) */
+	dmic2_active: dmic2-active-state {
+		clk-pins {
+			pins = "gpio8";
+			function = "dmic2_clk";
+			drive-strength = <8>;
+			output-high;
+		};
+
+		data-pins {
+			pins = "gpio9";
+			function = "dmic2_data";
+			drive-strength = <8>;
+			input-enable;
+		};
+	};
+
+	dmic23_active: dmic23-active-state {
+		clk-pins {
+			pins = "gpio6";
+			function = "dmic1_clk";
+			drive-strength = <8>;
+
+		};
+
+		data-pins {
+			pins = "gpio7";
+			function = "dmic1_data";
+			drive-strength = <8>;
+		};
+	};
+
+	dmic1_active: dmic1-active-state {
+		clk-pins {
+			pins = "gpio6";
+			function = "dmic1_clk";
+			drive-strength = <8>;
+			output-high;
+		};
+
+		data-pins {
+			pins = "gpio7";
+			function = "dmic1_data";
+			drive-strength = <8>;
+			input-enable;
+		};
+	};
+
+	dmic3_active: dmic3-active-state {
+		clk-pins {
+			pins = "gpio12";
+			function = "dmic3_clk";
+			drive-strength = <8>;
+			output-high;
+		};
+
+		data-pins {
+			pins = "gpio13";
+			function = "dmic3_data";
+			drive-strength = <8>;
+			input-enable;
+		};
+	};
+};
+
+&txmacro {
+	qcom,va-macro = <&vamacro>;
+	vdd-micb-supply = <&vreg_s4a_1p8>;
+	qcom,dmic-sample-rate = <2400000>;
+	status = "okay";
+};
+
+&pcie0 {
+	status = "okay";
+};
+
+&pcie0_phy {
+	vdda-phy-supply = <&vreg_l5a_0p88>;
+	vdda-pll-supply = <&vreg_l9a_1p2>;
+	status = "okay";
+};
+
+&pcieport0 {
+	wifi@0 {
+		compatible = "pci17cb,1101";
+		reg = <0x10000 0x0 0x0 0x0 0x0>;
+
+		vddrfacmn-supply = <&vreg_pmu_rfa_cmn>;
+		vddaon-supply = <&vreg_pmu_aon_0p59>;
+		vddwlcx-supply = <&vreg_pmu_wlcx_0p8>;
+		vddwlmx-supply = <&vreg_pmu_wlmx_0p85>;
+		vddrfa0p8-supply = <&vreg_pmu_rfa_0p8>;
+		vddrfa1p2-supply = <&vreg_pmu_rfa_1p2>;
+		vddrfa1p7-supply = <&vreg_pmu_rfa_1p7>;
+		vddpcie0p9-supply = <&vreg_pmu_pcie_0p9>;
+		vddpcie1p8-supply = <&vreg_pmu_pcie_1p8>;
+	};
+};
+
+&pm8150_gpios {
+	volume_up_n: volume-up-n-state {
+		pins = "gpio6";
+		function = "normal";
+		bias-pull-up;
+		input-enable;
+		power-source = <1>;
+	};
+};
+
+&pon {
+	mode-bootloader = <0x2>;
+	mode-recovery = <0x1>;
+};
+
+&pon_pwrkey {
+	status = "okay";
+};
+
+&pon_resin {
+	linux,code = <KEY_VOLUMEDOWN>;
+	status = "okay";
+};
+
+&qupv3_id_0 {
+	status = "okay";
+};
+
+&qupv3_id_1 {
+	status = "okay";
+};
+
+&qupv3_id_2 {
+	status = "okay";
+};
+
+&slpi {
+	firmware-name = "qcom/sm8250/LENOVO/J716F/slpi.mbn";
+	status = "okay";
+};
+
+&tlmm {
+	gpio-reserved-ranges = <40 4>;
+
+	cam_front_ir_reset_active: cam-front-ir-reset-active-state {
+		pins = "gpio92"; function = "gpio"; drive-strength = <2>; bias-disable;
+	};
+	cam_front_ir_reset_suspend: cam-front-ir-reset-suspend-state {
+		pins = "gpio92"; function = "gpio"; drive-strength = <2>; bias-pull-down;
+	};
+	fm_int_default: fm-int-default-state {
+		pins = "gpio51"; function = "gpio"; drive-strength = <2>; bias-pull-up;
+	};
+	hall_int_default: hall-int-default-state {
+		pins = "gpio121"; function = "gpio"; drive-strength = <2>; bias-pull-up;
+	};
+	pogo_en_default: pogo-en-default-state {
+		pins = "gpio65"; function = "gpio"; drive-strength = <2>; bias-disable;
+	};
+	pogo_det_default: pogo-det-default-state {
+		pins = "gpio24"; function = "gpio"; drive-strength = <2>; bias-pull-up;
+	};
+	sdc2_default_state: sdc2-default-state {
+		clk-pins { pins = "sdc2_clk"; drive-strength = <16>; bias-disable; };
+		cmd-pins { pins = "sdc2_cmd"; drive-strength = <16>; bias-pull-up; };
+		data-pins { pins = "sdc2_data"; drive-strength = <16>; bias-pull-up; };
+	};
+	sdc2_cd_default: sdc2-cd-default-state {
+		pins = "gpio77"; function = "gpio"; drive-strength = <2>; bias-pull-up;
+	};
+	sdc2_gate: sdc2-gate-state {
+		pins = "gpio116"; function = "gpio"; drive-strength = <2>; bias-disable;
+	};
+
+	sde_te_active_sleep: sde-te-active-sleep-state {
+		pins = "gpio66";
+		function = "mdp_vsync";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	sde_dsi_sleep: sde-dsi-sleep-state {
+		pins = "gpio75";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+		output-high;
+	};
+
+	sde_dsi_active: sde-dsi-active-state {
+		pins = "gpio75";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-disable;
+		output-high;
+	};
+
+	bt_en: bt-en-state {
+		pins = "gpio21";
+		function = "gpio";
+		drive-strength = <16>;
+		output-low;
+		bias-pull-up;
+	};
+
+	/* Open-drain I2C-HID interrupt lines for Pogo keyboard (GPIO 11) and touchpad (GPIO 14) */
+	kbd_int_default: kbd-int-default-state {
+		pins = "gpio11";
+		function = "gpio";
+		bias-pull-up;
+	};
+
+	tp_int_default: tp-int-default-state {
+		pins = "gpio14";
+		function = "gpio";
+		bias-pull-up;
+	};
+
+	mcu_pwr_default: mcu-pwr-default-state {
+		pins = "gpio25";
+		function = "gpio";
+		bias-disable;
+	};
+
+	ts_int_active: ts-int-active-state {
+		pins = "gpio39";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-pull-up;
+	};
+
+	ts_reset_active: ts-reset-active-state {
+		pins = "gpio38";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-pull-up;
+	};
+
+	ts_int_suspend: ts-int-suspend-state {
+		pins = "gpio39";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	ts_reset_suspend: ts-reset-suspend-state {
+		pins = "gpio38";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	fp_irq_active: fp-irq-active-state {
+		pins = "gpio23";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	fp_reset_active: fp-reset-active-state {
+		pins = "gpio22";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	fp_envdd_active: fp-envdd-active-state {
+		pins = "gpio100";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	ts_release: ts-release-state {
+		pins = "gpio38", "gpio39";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	spk1_irq_default: spk1-irq-default-state {
+		pins = "gpio67";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	spk2_irq_default: spk2-irq-default-state {
+		pins = "gpio113";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	spk3_irq_default: spk3-irq-default-state {
+		pins = "gpio126";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	spk4_irq_default: spk4-irq-default-state {
+		pins = "gpio68";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	spk_reset_default: spk-reset-default-state {
+		pins = "gpio131";
+		function = "gpio";
+		drive-strength = <16>;
+		bias-pull-up;
+		output-high;
+	};
+
+	/* Panel TE input on mdp_vsync (GPIO 66) */
+	panel_te_active: panel-te-active-state {
+		pins = "gpio66";
+		function = "mdp_vsync";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	panel_te_suspend: panel-te-suspend-state {
+		pins = "gpio66";
+		function = "mdp_vsync";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	qup_uart6_active: qup-uart6-active-state {
+		cts-pins {
+			pins = "gpio16";
+			function = "qup6";
+			bias-disable;
+		};
+
+		rts-pins {
+			pins = "gpio17";
+			function = "qup6";
+			bias-pull-down;
+		};
+
+		tx-pins {
+			pins = "gpio18";
+			function = "qup6";
+			bias-pull-up;
+		};
+
+		rx-pins {
+			pins = "gpio19";
+			function = "qup6";
+			bias-pull-up;
+		};
+	};
+
+	qup_uart6_sleep: qup-uart6-sleep-state {
+		cts-pins {
+			pins = "gpio16";
+			function = "gpio";
+			bias-disable;
+		};
+
+		rts-pins {
+			/* Keep active-low RTS asserted so BT SoC may send IBS wakeup bytes */
+			pins = "gpio17";
+			function = "gpio";
+			bias-pull-down;
+		};
+
+		tx-pins {
+			pins = "gpio18";
+			function = "gpio";
+			bias-pull-up;
+		};
+
+		rx-pins {
+			pins = "gpio19";
+			function = "gpio";
+			bias-pull-up;
+		};
+	};
+
+	wlan_en: wlan-en-state {
+		pins = "gpio20";
+		function = "gpio";
+		drive-strength = <16>;
+		output-low;
+		bias-pull-up;
+	};
+};
+
+&uart6 {
+	/delete-property/ interrupts;
+	interrupts-extended = <&intc GIC_SPI 607 IRQ_TYPE_LEVEL_HIGH>,
+			      <&tlmm 19 IRQ_TYPE_EDGE_FALLING>;
+	pinctrl-names = "default", "sleep";
+	pinctrl-0 = <&qup_uart6_active>;
+	pinctrl-1 = <&qup_uart6_sleep>;
+	status = "okay";
+
+	bluetooth {
+		compatible = "qcom,qca6390-bt";
+
+		vddrfacmn-supply = <&vreg_pmu_rfa_cmn>;
+		vddaon-supply = <&vreg_pmu_aon_0p59>;
+		vddbtcmx-supply = <&vreg_pmu_btcmx_0p85>;
+		vddrfa0p8-supply = <&vreg_pmu_rfa_0p8>;
+		vddrfa1p2-supply = <&vreg_pmu_rfa_1p2>;
+		vddrfa1p7-supply = <&vreg_pmu_rfa_1p7>;
+
+		/* Fallback BD_ADDR (htnv20.bin omits EDL_TAG_ID_BD_ADDR); BT_EN is owned by qca6390-pmu */
+		local-bd-address = [68 50 ed 71 6f 21];
+	};
+};
+
+&ufs_mem_hc {
+	vcc-supply = <&vreg_l17a_2p5>;
+	vcc-max-microamp = <800000>;
+	vccq-supply = <&vreg_l6a_1p2>;
+	vccq-max-microamp = <800000>;
+	vccq2-supply = <&vreg_s4a_1p8>;
+	vccq2-max-microamp = <800000>;
+
+	status = "okay";
+};
+
+&ufs_mem_phy {
+	vdda-phy-supply = <&vreg_l5a_0p88>;
+	vdda-pll-supply = <&vreg_l9a_1p2>;
+
+	status = "okay";
+};
+
+&usb_1 {
+	compatible = "lenovo,j716f-dwc3";
+	usb-role-switch;
+	status = "okay";
+};
+
+&usb_1_dwc3 {
+	dr_mode = "otg";
+	usb-role-switch;
+	role-switch-default-mode = "peripheral";
+	snps,dis_u3_susphy_quirk;
+};
+
+&usb_1_hsphy {
+	vdda-pll-supply = <&vreg_l5a_0p88>;
+	vdda18-supply = <&vreg_l12a_1p8>;
+	vdda33-supply = <&vreg_l2a_3p1>;
+
+	status = "okay";
+};
+
+&usb_1_qmpphy {
+	vdda-phy-supply = <&vreg_l9a_1p2>;
+	vdda-pll-supply = <&vreg_l18a_0p9>;
+	mode-switch;
+
+	status = "okay";
+};
+
+&venus {
+	firmware-name = "qcom/sm8250/LENOVO/J716F/venus.bin";
+	status = "okay";
+
+	video-decoder {
+		compatible = "venus-decoder";
+	};
+
+	video-encoder {
+		compatible = "venus-encoder";
+	};
+};
+
+/* Dual-DSI 2560x1600@90Hz command-mode Raydium RM69380 AMOLED */
+&mdss {
+	memory-region = <&cont_splash_mem>;
+	status = "okay";
+};
+
+&mdss_dsi0 {
+	vdda-supply = <&vreg_l9a_1p2>;
+	qcom,dual-dsi-mode;
+	qcom,sync-dual-dsi;
+	qcom,master-dsi;
+	pinctrl-names = "default", "sleep";
+	pinctrl-0 = <&panel_te_active>;
+	pinctrl-1 = <&panel_te_suspend>;
+	status = "okay";
+
+	panel: panel@0 {
+		compatible = "lenovo,j716f-edo-rm69380", "raydium,rm69380";
+		reg = <0>;
+
+		vddio-supply = <&vreg_l14a_1p88>;
+		vdd-supply = <&vreg_l11c_3p3>;
+		avdd-supply = <&panel_avdd>;
+		enable-gpios = <&tlmm 60 GPIO_ACTIVE_HIGH>;
+
+		reset-gpios = <&tlmm 75 GPIO_ACTIVE_LOW>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+
+				panel_in_0: endpoint {
+					remote-endpoint = <&mdss_dsi0_out>;
+				};
+			};
+
+			port@1 {
+				reg = <1>;
+
+				panel_in_1: endpoint {
+					remote-endpoint = <&mdss_dsi1_out>;
+				};
+			};
+		};
+	};
+};
+
+&mdss_dsi0_out {
+
+	data-lanes = <0 1 2 3>;
+	remote-endpoint = <&panel_in_0>;
+};
+
+&mdss_dsi0_phy {
+	vdds-supply = <&vreg_l5a_0p88>;
+
+	phy-type = <PHY_TYPE_DPHY>;
+	status = "okay";
+};
+
+&mdss_dsi1 {
+	vdda-supply = <&vreg_l9a_1p2>;
+	qcom,dual-dsi-mode;
+	qcom,sync-dual-dsi;
+	/* DSI1 is the slave, so it takes DSI0's PHY clocks */
+	assigned-clock-parents = <&mdss_dsi0_phy 0>, <&mdss_dsi0_phy 1>;
+	status = "okay";
+};
+
+&mdss_dsi1_out {
+	data-lanes = <0 1 2 3>;
+	remote-endpoint = <&panel_in_1>;
+};
+
+&mdss_dsi1_phy {
+	vdds-supply = <&vreg_l5a_0p88>;
+	phy-type = <PHY_TYPE_DPHY>;
+	status = "okay";
+};
+
+&mdss_dp {
+	#sound-dai-cells = <0>;
+	sound-name-prefix = "DisplayPort";
+	status = "okay";
+};
+&mdss_dp_out {
+	data-lanes = <0 1 2 3>;
+	link-frequencies = /bits/ 64 <1620000000 2700000000 5400000000 8100000000>;
+	remote-endpoint = <&usb_1_qmpphy_dp_in>;
+};
+&usb_1_qmpphy_dp_in { remote-endpoint = <&mdss_dp_out>; };
+&usb_1_qmpphy_out { remote-endpoint = <&redriver_phy_con_ss>; };
+
+&pm8150b_vbus {
+	regulator-min-microamp = <500000>;
+	regulator-max-microamp = <3000000>;
+	vin-supply = <&vdd_5v_boost>;
+	status = "okay";
+};
+
+&pm8150b_gpios {
+	haptics_boost_default: haptics-boost-default-state {
+		pins = "gpio5";
+		function = "normal";
+		bias-disable;
+		power-source = <1>;
+		output-low;
+		qcom,drive-strength = <3>;
+	};
+};
+
+&pm8150b_haptics {
+	vdd-supply = <&vdd_hap_boost>;
+	qcom,actuator-type = "erm";
+	qcom,vmax-mv = <3600>;
+	qcom,play-rate-us = <6667>;
+	status = "okay";
+};
+
+&sdc2_sleep_state {
+	clk-pins {
+		pins = "sdc2_clk";
+		drive-strength = <2>;
+		/delete-property/ bias-disable;
+		bias-pull-down;
+	};
+
+	cmd-pins {
+		pins = "sdc2_cmd";
+		drive-strength = <2>;
+		/delete-property/ bias-pull-up;
+		bias-pull-down;
+	};
+
+	data-pins {
+		pins = "sdc2_data";
+		drive-strength = <2>;
+		/delete-property/ bias-pull-up;
+		bias-pull-down;
+	};
+};
+
+&sdhc_2 {
+	cd-gpios = <&tlmm 77 GPIO_ACTIVE_HIGH>;
+	pinctrl-names = "default", "sleep";
+	pinctrl-0 = <&sdc2_default_state &sdc2_cd_default>;
+	pinctrl-1 = <&sdc2_sleep_state &sdc2_cd_default>;
+	vmmc-supply = <&vdd_sdc2>;
+	vqmmc-supply = <&vreg_l6c_2p9>;
+	no-sdio;
+	no-mmc;
+	status = "okay";
+};
+
+&pm8150b_charger {
+	/* GPIO 25: Pogo MCU rail, GPIO 65: cradle VBUS mux, GPIO 24: cradle detect */
+	monitored-battery = <&battery>;
+	power-supplies = <&pm8150b_typec>;
+	pogo-pwr-gpios = <&tlmm 25 GPIO_ACTIVE_HIGH>;
+	pogo-en-gpios = <&tlmm 65 GPIO_ACTIVE_HIGH>;
+	pogo-det-gpios = <&tlmm 24 GPIO_ACTIVE_LOW>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&mcu_pwr_default &pogo_en_default &pogo_det_default>;
+	lenovo,no-batt-therm;
+	status = "okay";
+};
+
+&pm8150b_typec {
+	vdd-pdphy-supply = <&vreg_l2a_3p1>;
+	status = "okay";
+
+	connector {
+		compatible = "usb-c-connector";
+		label = "USB-C";
+		power-role = "dual";
+		data-role = "dual";
+		self-powered;
+		op-sink-microwatt = <10000000>;
+		source-pdos = <PDO_FIXED(5000, 3000, PDO_FIXED_DUAL_ROLE | PDO_FIXED_USB_COMM | PDO_FIXED_DATA_SWAP)>;
+		sink-pdos = <PDO_FIXED(5000, 3000, PDO_FIXED_DUAL_ROLE | PDO_FIXED_USB_COMM | PDO_FIXED_DATA_SWAP) PDO_FIXED(9000, 3000, 0)>;
+
+		usb-role-switch = <&usb_1>;
+
+		altmodes {
+			displayport { svid = /bits/ 16 <0xff01>; vdo = <0x00001c46>; };
+		};
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			port@1 { reg = <1>; typec_con_ss: endpoint { remote-endpoint = <&redriver_usb_con_ss>; }; };
+			port@2 { reg = <2>; typec_con_sbu: endpoint { remote-endpoint = <&fsa4480_sbu_in>; }; };
+		};
+	};
+};
+
+&cpu7_opp_table {
+	cpu7_opp22: opp-3187200000 {
+		opp-hz = /bits/ 64 <3187200000>;
+		opp-peak-kBps = <8368000 51609600>;
+	};
+};
+
+&mdp_opp_table {
+	opp-552000000 {
+		opp-hz = /bits/ 64 <552000000>;
+		required-opps = <&rpmhpd_opp_nom_l1>;
+	};
+
+	opp-600000000 {
+		opp-hz = /bits/ 64 <600000000>;
+		required-opps = <&rpmhpd_opp_turbo>;
+	};
+
+	opp-690000000 {
+		opp-hz = /bits/ 64 <690000000>;
+		required-opps = <&rpmhpd_opp_turbo_l1>;
+	};
+};
+
+&dp_opp_table {
+	opp-810000000 {
+		required-opps = <&rpmhpd_opp_turbo_l1>;
+	};
+};

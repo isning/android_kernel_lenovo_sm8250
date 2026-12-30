@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * Bootloader ABL board-id / msm-id identification overlay for
+ * Lenovo Xiaoxin Pad Pro 2021 (TB-J716F).
+ */
+
+/dts-v1/;
+/plugin/;
+
+/ {
+	model = "Lenovo Xiaoxin Pad Pro 2021";
+	compatible = "lenovo,j716f", "qcom,sm8250";
+	qcom,msm-id = <0x164 0x20001>;
+	qcom,board-id = <0x2010008 0x0>;
+};
+
+&soc {
+};
