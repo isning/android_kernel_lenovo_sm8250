@@ -491,7 +491,7 @@
 
 		vreg_l6c_2p9: ldo6 {
 			regulator-name = "vreg_l6c_2p9";
-			regulator-min-microvolt = <1800000>;
+			regulator-min-microvolt = <1808000>;
 			regulator-max-microvolt = <2960000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 			regulator-allow-set-load;
@@ -679,7 +679,6 @@
 &gpu_opp_table {
 	opp-670000000 {
 		opp-peak-kBps = <10944000>;
-		status = "disabled";
 	};
 
 	opp-587000000 {
@@ -1594,6 +1593,16 @@
 
 &tlmm {
 	gpio-reserved-ranges = <40 4>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&dbmd8_unused_sleep>;
+
+	/* Unused DBMD8 voice DSP reset (GPIO 10) and wakeup (GPIO 15) lines */
+	dbmd8_unused_sleep: dbmd8-unused-sleep-state {
+		pins = "gpio10", "gpio15";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
 
 	cam_front_ir_reset_active: cam-front-ir-reset-active-state {
 		pins = "gpio92"; function = "gpio"; drive-strength = <2>; bias-disable;
