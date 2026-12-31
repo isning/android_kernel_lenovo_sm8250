@@ -102,6 +102,9 @@ static bool smb1390_safety_ok(struct smb1390_chip *chip)
 		goto out_put;
 
 	if (usb_psy && !IS_ERR(usb_psy)) {
+		rc = power_supply_get_property(usb_psy, POWER_SUPPLY_PROP_STATUS, &pval);
+		if (rc == 0 && pval.intval == POWER_SUPPLY_STATUS_NOT_CHARGING)
+			goto out_put;
 		rc = power_supply_get_property(usb_psy, POWER_SUPPLY_PROP_VOLTAGE_NOW, &pval);
 		if (rc == 0 && pval.intval > 0 && pval.intval < SMB1390_MIN_ADAPTER_UV)
 			goto out_put;
