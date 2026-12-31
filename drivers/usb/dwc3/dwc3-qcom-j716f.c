@@ -9,6 +9,7 @@
 #include <linux/of.h>
 #include <linux/clk.h>
 #include <linux/irq.h>
+#include <linux/jiffies.h>
 #include <linux/of_clk.h>
 #include <linux/module.h>
 #include <linux/kernel.h>
@@ -17,8 +18,10 @@
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/phy/phy.h>
+#include <linux/pm_wakeup.h>
 #include <linux/usb/of.h>
 #include <linux/usb/role.h>
+#include <linux/workqueue.h>
 #include "core.h"
 #include <linux/reset.h>
 #include <linux/iopoll.h>
@@ -55,6 +58,12 @@
 
 /* Qualcomm SoCs with multiport support has up to 4 ports */
 #define DWC3_QCOM_MAX_PORTS	4
+
+/* GKI peripheral host-session wakeup grace & check intervals */
+#define DWC3_QCOM_J716F_ATTACH_GRACE_MS	5000
+#define DWC3_QCOM_J716F_REBIND_GRACE_MS	3000
+#define DWC3_QCOM_J716F_GRACE_POLL_MS	250
+#define DWC3_QCOM_J716F_ACTIVE_POLL_MS	2000
 
 static const u32 pwr_evnt_irq_stat_reg[DWC3_QCOM_MAX_PORTS] = {
 	0x58,
@@ -94,6 +103,11 @@ struct dwc3_qcom {
 	struct usb_role_switch	*role_sw;
 	struct usb_role_switch	*child_role_sw;
 	enum usb_role		current_role;
+	struct delayed_work	wakeup_work;
+	spinlock_t		wakeup_lock;
+	unsigned long		grace_deadline;
+	bool			usb_awake_held;
+	bool			host_seen;
 	struct icc_path		*icc_path_ddr;
 	struct icc_path		*icc_path_apps;
 };
@@ -793,6 +807,132 @@ static int dwc3_qcom_of_register_core(struct platform_device *pdev)
 }
 
 
+static bool dwc3_qcom_j716f_is_host_connected(struct dwc3_qcom *qcom)
+{
+	struct dwc3 *dwc;
+	unsigned long flags;
+	bool connected;
+
+	if (!qcom || !qcom->dwc3)
+		return false;
+
+	if (READ_ONCE(qcom->current_role) != USB_ROLE_DEVICE)
+		return false;
+
+	dwc = platform_get_drvdata(qcom->dwc3);
+	if (!dwc)
+		return false;
+
+	spin_lock_irqsave(&dwc->lock, flags);
+	connected = dwc->connected;
+	spin_unlock_irqrestore(&dwc->lock, flags);
+
+	return connected;
+}
+
+static void dwc3_qcom_j716f_release_wakeup_locked(struct dwc3_qcom *qcom)
+{
+	qcom->host_seen = false;
+	qcom->grace_deadline = 0;
+	if (qcom->usb_awake_held) {
+		qcom->usb_awake_held = false;
+		pm_relax(qcom->dev);
+	}
+}
+
+static void dwc3_qcom_j716f_stop_wakeup(struct dwc3_qcom *qcom)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&qcom->wakeup_lock, flags);
+	dwc3_qcom_j716f_release_wakeup_locked(qcom);
+	spin_unlock_irqrestore(&qcom->wakeup_lock, flags);
+
+	cancel_delayed_work_sync(&qcom->wakeup_work);
+
+	spin_lock_irqsave(&qcom->wakeup_lock, flags);
+	dwc3_qcom_j716f_release_wakeup_locked(qcom);
+	spin_unlock_irqrestore(&qcom->wakeup_lock, flags);
+}
+
+static void dwc3_qcom_j716f_start_device_wakeup(struct dwc3_qcom *qcom)
+{
+	unsigned long flags, expires;
+
+	spin_lock_irqsave(&qcom->wakeup_lock, flags);
+	if (!qcom->host_seen) {
+		expires = jiffies +
+			  msecs_to_jiffies(DWC3_QCOM_J716F_ATTACH_GRACE_MS);
+		if (!expires)
+			expires = 1;
+		qcom->grace_deadline = expires;
+	}
+	if (!qcom->usb_awake_held) {
+		qcom->usb_awake_held = true;
+		pm_stay_awake(qcom->dev);
+	}
+	spin_unlock_irqrestore(&qcom->wakeup_lock, flags);
+
+	mod_delayed_work(system_wq, &qcom->wakeup_work,
+			 msecs_to_jiffies(DWC3_QCOM_J716F_GRACE_POLL_MS));
+}
+
+static void dwc3_qcom_j716f_wakeup_work(struct work_struct *work)
+{
+	struct dwc3_qcom *qcom = container_of(work, struct dwc3_qcom,
+					      wakeup_work.work);
+	unsigned long flags, now = jiffies, next_delay = 0;
+	bool connected;
+
+	if (READ_ONCE(qcom->current_role) != USB_ROLE_DEVICE) {
+		spin_lock_irqsave(&qcom->wakeup_lock, flags);
+		dwc3_qcom_j716f_release_wakeup_locked(qcom);
+		spin_unlock_irqrestore(&qcom->wakeup_lock, flags);
+		return;
+	}
+
+	connected = dwc3_qcom_j716f_is_host_connected(qcom);
+
+	spin_lock_irqsave(&qcom->wakeup_lock, flags);
+	if (connected) {
+		qcom->host_seen = true;
+		qcom->grace_deadline = 0;
+		if (!qcom->usb_awake_held) {
+			qcom->usb_awake_held = true;
+			pm_stay_awake(qcom->dev);
+		}
+		next_delay = msecs_to_jiffies(DWC3_QCOM_J716F_ACTIVE_POLL_MS);
+	} else {
+		if (qcom->host_seen) {
+			/*
+			 * Bridge transient gadget UDC unbind/rebind (such as
+			 * `adb root` or USB function switches while screen is
+			 * off) before releasing the wakeup source.
+			 */
+			qcom->host_seen = false;
+			qcom->grace_deadline = now +
+				msecs_to_jiffies(DWC3_QCOM_J716F_REBIND_GRACE_MS);
+			if (!qcom->grace_deadline)
+				qcom->grace_deadline = 1;
+		}
+
+		if (qcom->grace_deadline &&
+		    time_before(now, qcom->grace_deadline)) {
+			if (!qcom->usb_awake_held) {
+				qcom->usb_awake_held = true;
+				pm_stay_awake(qcom->dev);
+			}
+			next_delay = msecs_to_jiffies(DWC3_QCOM_J716F_GRACE_POLL_MS);
+		} else {
+			dwc3_qcom_j716f_release_wakeup_locked(qcom);
+		}
+	}
+	spin_unlock_irqrestore(&qcom->wakeup_lock, flags);
+
+	if (next_delay)
+		mod_delayed_work(system_wq, &qcom->wakeup_work, next_delay);
+}
+
 static int dwc3_qcom_j716f_role_set(struct usb_role_switch *sw, enum usb_role role)
 {
 	struct dwc3_qcom *qcom = usb_role_switch_get_drvdata(sw);
@@ -807,11 +947,12 @@ static int dwc3_qcom_j716f_role_set(struct usb_role_switch *sw, enum usb_role ro
 
 	if (!enable) {
 		scoped_guard(mutex, &dwc3_qcom_utmi_lock) {
-			qcom->current_role = role;
+			WRITE_ONCE(qcom->current_role, role);
 			qcom->vbus_override = false;
 			if (qcom->qscratch_base && !qcom->is_suspended)
 				dwc3_qcom_vbus_override_enable(qcom, false);
 		}
+		dwc3_qcom_j716f_stop_wakeup(qcom);
 	}
 
 	if (qcom->child_role_sw)
@@ -819,11 +960,12 @@ static int dwc3_qcom_j716f_role_set(struct usb_role_switch *sw, enum usb_role ro
 
 	if (enable) {
 		scoped_guard(mutex, &dwc3_qcom_utmi_lock) {
-			qcom->current_role = role;
+			WRITE_ONCE(qcom->current_role, role);
 			qcom->vbus_override = true;
 			if (qcom->qscratch_base && !qcom->is_suspended)
 				dwc3_qcom_vbus_override_enable(qcom, true);
 		}
+		dwc3_qcom_j716f_start_device_wakeup(qcom);
 	}
 
 	return ret;
@@ -875,6 +1017,8 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, qcom);
 	qcom->dev = &pdev->dev;
+	spin_lock_init(&qcom->wakeup_lock);
+	INIT_DELAYED_WORK(&qcom->wakeup_work, dwc3_qcom_j716f_wakeup_work);
 
 	qcom->resets = devm_reset_control_array_get_optional_exclusive(dev);
 	if (IS_ERR(qcom->resets)) {
@@ -946,20 +1090,20 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 	if (qcom->mode != USB_DR_MODE_HOST)
 		dwc3_qcom_vbus_override_enable(qcom, true);
 
-	/* register extcon to override sw_vbus on Vbus change later */
-	ret = dwc3_qcom_register_extcon(qcom);
-	if (ret)
-		goto interconnect_exit;
-
-	ret = dwc3_qcom_j716f_setup_role_switch(qcom);
-	if (ret)
-		goto interconnect_exit;
-
-	dwc3_qcom_j716f_role_set(qcom->role_sw, USB_ROLE_DEVICE);
-
 	wakeup_source = of_property_read_bool(dev->of_node, "wakeup-source");
 	device_init_wakeup(&pdev->dev, wakeup_source);
 	device_init_wakeup(&qcom->dwc3->dev, wakeup_source);
+
+	/* register extcon to override sw_vbus on Vbus change later */
+	ret = dwc3_qcom_register_extcon(qcom);
+	if (ret)
+		goto wakeup_exit;
+
+	ret = dwc3_qcom_j716f_setup_role_switch(qcom);
+	if (ret)
+		goto wakeup_exit;
+
+	dwc3_qcom_j716f_role_set(qcom->role_sw, USB_ROLE_DEVICE);
 
 	qcom->is_suspended = false;
 	pm_runtime_set_active(dev);
@@ -968,7 +1112,10 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 
 	return 0;
 
-interconnect_exit:
+wakeup_exit:
+	dwc3_qcom_j716f_stop_wakeup(qcom);
+	device_init_wakeup(&qcom->dwc3->dev, false);
+	device_init_wakeup(&pdev->dev, false);
 	dwc3_qcom_interconnect_exit(qcom);
 depopulate:
 	of_platform_depopulate(&pdev->dev);
@@ -1002,10 +1149,16 @@ static void dwc3_qcom_remove(struct platform_device *pdev)
 			dwc3_qcom_utmi_inst = NULL;
 	}
 
-	if (qcom->child_role_sw)
-		usb_role_switch_put(qcom->child_role_sw);
 	if (qcom->role_sw)
 		usb_role_switch_unregister(qcom->role_sw);
+	if (qcom->child_role_sw)
+		usb_role_switch_put(qcom->child_role_sw);
+
+	WRITE_ONCE(qcom->current_role, USB_ROLE_NONE);
+	dwc3_qcom_j716f_stop_wakeup(qcom);
+	device_init_wakeup(&qcom->dwc3->dev, false);
+	device_init_wakeup(&pdev->dev, false);
+
 	of_platform_depopulate(&pdev->dev);
 	platform_device_put(qcom->dwc3);
 
@@ -1020,6 +1173,29 @@ static void dwc3_qcom_remove(struct platform_device *pdev)
 
 	pm_runtime_allow(dev);
 	pm_runtime_disable(dev);
+}
+
+static int __maybe_unused dwc3_qcom_pm_prepare(struct device *dev)
+{
+	struct dwc3_qcom *qcom = dev_get_drvdata(dev);
+	unsigned long flags;
+
+	if (dwc3_qcom_j716f_is_host_connected(qcom)) {
+		spin_lock_irqsave(&qcom->wakeup_lock, flags);
+		qcom->host_seen = true;
+		qcom->grace_deadline = 0;
+		if (!qcom->usb_awake_held) {
+			qcom->usb_awake_held = true;
+			pm_stay_awake(qcom->dev);
+		}
+		spin_unlock_irqrestore(&qcom->wakeup_lock, flags);
+
+		mod_delayed_work(system_wq, &qcom->wakeup_work,
+				 msecs_to_jiffies(DWC3_QCOM_J716F_ACTIVE_POLL_MS));
+		return -EBUSY;
+	}
+
+	return 0;
 }
 
 static int __maybe_unused dwc3_qcom_pm_suspend(struct device *dev)
@@ -1049,6 +1225,10 @@ static int __maybe_unused dwc3_qcom_pm_resume(struct device *dev)
 
 	qcom->pm_suspended = false;
 
+	if (READ_ONCE(qcom->current_role) == USB_ROLE_DEVICE)
+		mod_delayed_work(system_wq, &qcom->wakeup_work,
+				 msecs_to_jiffies(DWC3_QCOM_J716F_GRACE_POLL_MS));
+
 	return 0;
 }
 
@@ -1067,6 +1247,7 @@ static int __maybe_unused dwc3_qcom_runtime_resume(struct device *dev)
 }
 
 static const struct dev_pm_ops dwc3_qcom_dev_pm_ops = {
+	.prepare = pm_sleep_ptr(dwc3_qcom_pm_prepare),
 	SET_SYSTEM_SLEEP_PM_OPS(dwc3_qcom_pm_suspend, dwc3_qcom_pm_resume)
 	SET_RUNTIME_PM_OPS(dwc3_qcom_runtime_suspend, dwc3_qcom_runtime_resume,
 			   NULL)
