@@ -28,6 +28,7 @@
 #include "dpu_hw_lm.h"
 #include "dpu_hw_ctl.h"
 #include "dpu_hw_dspp.h"
+#include "dpu_crtc_srgb_lut.h"
 #include "dpu_crtc.h"
 #include "dpu_plane.h"
 #include "dpu_encoder.h"
@@ -42,8 +43,10 @@
 /* timeout in ms waiting for frame done */
 #define DPU_CRTC_FRAME_DONE_TIMEOUT_MS	60
 
-#define	CONVERT_S3_15(val) \
-	(((((u64)val) & ~BIT_ULL(63)) >> 17) & GENMASK_ULL(17, 0))
+static inline u32 dpu_crtc_convert_s3_15(u64 val)
+{
+	return drm_color_ctm_s31_32_to_qm_n(val, 3, 15) & GENMASK(17, 0);
+}
 
 static struct dpu_kms *_dpu_crtc_get_kms(struct drm_crtc *crtc)
 {
@@ -800,25 +803,63 @@ static void _dpu_crtc_get_pcc_coeff(struct drm_crtc_state *state,
 	if (!ctm)
 		return;
 
-	cfg->r.r = CONVERT_S3_15(ctm->matrix[0]);
-	cfg->g.r = CONVERT_S3_15(ctm->matrix[1]);
-	cfg->b.r = CONVERT_S3_15(ctm->matrix[2]);
+	cfg->r.r = dpu_crtc_convert_s3_15(ctm->matrix[0]);
+	cfg->r.g = dpu_crtc_convert_s3_15(ctm->matrix[1]);
+	cfg->r.b = dpu_crtc_convert_s3_15(ctm->matrix[2]);
 
-	cfg->r.g = CONVERT_S3_15(ctm->matrix[3]);
-	cfg->g.g = CONVERT_S3_15(ctm->matrix[4]);
-	cfg->b.g = CONVERT_S3_15(ctm->matrix[5]);
+	cfg->g.r = dpu_crtc_convert_s3_15(ctm->matrix[3]);
+	cfg->g.g = dpu_crtc_convert_s3_15(ctm->matrix[4]);
+	cfg->g.b = dpu_crtc_convert_s3_15(ctm->matrix[5]);
 
-	cfg->r.b = CONVERT_S3_15(ctm->matrix[6]);
-	cfg->g.b = CONVERT_S3_15(ctm->matrix[7]);
-	cfg->b.b = CONVERT_S3_15(ctm->matrix[8]);
+	cfg->b.r = dpu_crtc_convert_s3_15(ctm->matrix[6]);
+	cfg->b.g = dpu_crtc_convert_s3_15(ctm->matrix[7]);
+	cfg->b.b = dpu_crtc_convert_s3_15(ctm->matrix[8]);
 }
 
-static void _dpu_crtc_get_gc_lut(struct drm_crtc_state *state, struct dpu_hw_gc_lut *gc_lut)
+static bool _dpu_crtc_pcc_is_identity(const struct dpu_hw_pcc_cfg *cfg)
 {
-	struct drm_color_lut *lut = (struct drm_color_lut *)state->gamma_lut->data;
+	return cfg->r.r == 0x8000 && cfg->r.g == 0 && cfg->r.b == 0 &&
+	       cfg->g.r == 0 && cfg->g.g == 0x8000 && cfg->g.b == 0 &&
+	       cfg->b.r == 0 && cfg->b.g == 0 && cfg->b.b == 0x8000;
+}
+
+static bool _dpu_crtc_get_igc_lut(struct drm_crtc_state *state,
+				  struct dpu_hw_igc_lut *igc_lut)
+{
+	struct drm_color_lut *lut;
+	int i;
+
+	if (!state->degamma_lut ||
+	    drm_color_lut_size(state->degamma_lut) != IGC_TBL_LEN)
+		return false;
+
+	lut = (struct drm_color_lut *)state->degamma_lut->data;
+	if (!lut)
+		return false;
+
+	for (i = 0; i < IGC_TBL_LEN; i++) {
+		igc_lut->c0[i] = drm_color_lut_extract(lut[i].green, 12);
+		igc_lut->c1[i] = drm_color_lut_extract(lut[i].blue, 12);
+		igc_lut->c2[i] = drm_color_lut_extract(lut[i].red, 12);
+	}
+	return true;
+}
+
+static bool _dpu_crtc_get_gc_lut(struct drm_crtc_state *state,
+				 struct dpu_hw_gc_lut *gc_lut)
+{
+	struct drm_color_lut *lut;
 	u32 even, odd;
 	int i;
-	if (!lut) return;
+
+	if (!state->gamma_lut ||
+	    drm_color_lut_size(state->gamma_lut) != DPU_GAMMA_LUT_SIZE)
+		return false;
+
+	lut = (struct drm_color_lut *)state->gamma_lut->data;
+	if (!lut)
+		return false;
+
 	for (i = 0; i < PGC_TBL_LEN; i++) {
 		even = drm_color_lut_extract(lut[i * 2].green, 10);
 		odd = drm_color_lut_extract(lut[i * 2 + 1].green, 10);
@@ -831,6 +872,7 @@ static void _dpu_crtc_get_gc_lut(struct drm_crtc_state *state, struct dpu_hw_gc_
 		gc_lut->c2[i] = even | (odd << 16);
 	}
 	gc_lut->flags = 0;
+	return true;
 }
 
 static void _dpu_crtc_setup_cp_blocks(struct drm_crtc *crtc)
@@ -839,36 +881,106 @@ static void _dpu_crtc_setup_cp_blocks(struct drm_crtc *crtc)
 	struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc->state);
 	struct dpu_crtc_mixer *mixer = cstate->mixers;
 	struct dpu_hw_pcc_cfg cfg;
-	struct dpu_hw_gc_lut *gc_lut = NULL;
+	struct dpu_hw_igc_lut *user_igc_lut = NULL;
+	struct dpu_hw_gc_lut *user_gc_lut = NULL;
+	const struct dpu_hw_igc_lut *igc_lut = NULL;
+	const struct dpu_hw_gc_lut *gc_lut = NULL;
+	enum dpu_dspp_lut_mode want_igc_mode = DPU_DSPP_LUT_DISABLED;
+	enum dpu_dspp_lut_mode want_gc_mode = DPU_DSPP_LUT_DISABLED;
+	u32 igc_blob_id = 0, gc_blob_id = 0;
+	bool needs_modeset = drm_atomic_crtc_needs_modeset(state);
+	bool has_active_pcc = false;
 	struct dpu_hw_ctl *ctl;
 	struct dpu_hw_dspp *dspp;
 	int i;
 
-	if (!state->color_mgmt_changed && !drm_atomic_crtc_needs_modeset(state))
+	if (!state->color_mgmt_changed && !needs_modeset)
 		return;
 
-	if (state->gamma_lut) {
-		gc_lut = kzalloc(sizeof(*gc_lut), GFP_ATOMIC);
-		if (gc_lut) _dpu_crtc_get_gc_lut(state, gc_lut);
+	if (state->ctm) {
+		_dpu_crtc_get_pcc_coeff(state, &cfg);
+		has_active_pcc = !_dpu_crtc_pcc_is_identity(&cfg);
 	}
+
+	/*
+	 * KMS CTM is defined in linear light. Frame non-identity DSPP_PCC in
+	 * linear sRGB (DSPP_IGC EOTF -> DSPP_PCC -> DSPP_GC OETF) whenever
+	 * userspace has not supplied explicit CRTC DEGAMMA_LUT / GAMMA_LUT
+	 * blobs, and bypass all three blocks cleanly when CTM is NULL/identity.
+	 */
+	if (state->degamma_lut &&
+	    drm_color_lut_size(state->degamma_lut) == IGC_TBL_LEN) {
+		want_igc_mode = DPU_DSPP_LUT_USER;
+		igc_blob_id = state->degamma_lut->base.id;
+	} else if (has_active_pcc) {
+		want_igc_mode = DPU_DSPP_LUT_SRGB;
+		igc_lut = &dpu_srgb_degamma_igc_lut;
+	}
+
+	if (state->gamma_lut &&
+	    drm_color_lut_size(state->gamma_lut) == DPU_GAMMA_LUT_SIZE) {
+		want_gc_mode = DPU_DSPP_LUT_USER;
+		gc_blob_id = state->gamma_lut->base.id;
+	} else if (has_active_pcc) {
+		want_gc_mode = DPU_DSPP_LUT_SRGB;
+		gc_lut = &dpu_srgb_regamma_gc_lut;
+	}
+
 	for (i = 0; i < cstate->num_mixers; i++) {
 		ctl = mixer[i].lm_ctl;
 		dspp = mixer[i].hw_dspp;
-		if (!dspp) continue;
-		if (dspp->ops.setup_pcc) {
-			if (!state->ctm) dspp->ops.setup_pcc(dspp, NULL);
-			else { _dpu_crtc_get_pcc_coeff(state, &cfg); dspp->ops.setup_pcc(dspp, &cfg); }
-			ctl->ops.update_pending_flush_dspp(ctl, mixer[i].hw_dspp->idx, DPU_DSPP_PCC);
+		if (!dspp)
+			continue;
+
+		if (needs_modeset)
+			dpu_hw_dspp_invalidate_cache(dspp);
+
+		if (dspp->ops.setup_igc &&
+		    (dspp->igc_mode != want_igc_mode ||
+		     (want_igc_mode == DPU_DSPP_LUT_USER &&
+		      dspp->igc_blob_id != igc_blob_id))) {
+			if (want_igc_mode == DPU_DSPP_LUT_USER && !user_igc_lut) {
+				user_igc_lut = kzalloc(sizeof(*user_igc_lut), GFP_ATOMIC);
+				if (user_igc_lut && _dpu_crtc_get_igc_lut(state, user_igc_lut))
+					igc_lut = user_igc_lut;
+			}
+			dspp->ops.setup_igc(dspp, igc_lut);
+			dspp->igc_mode = igc_lut ? want_igc_mode : DPU_DSPP_LUT_DISABLED;
+			dspp->igc_blob_id = igc_lut ? igc_blob_id : 0;
+			ctl->ops.update_pending_flush_dspp(ctl, dspp->idx, DPU_DSPP_IGC);
 		}
-		if (dspp->ops.setup_gc) {
-			if (state->gamma_lut && gc_lut)
-				dspp->ops.setup_gc(dspp, gc_lut);
-			else
-				dspp->ops.setup_gc(dspp, NULL);
-			ctl->ops.update_pending_flush_dspp(ctl, mixer[i].hw_dspp->idx, DPU_DSPP_GC);
+
+		if (dspp->ops.setup_pcc &&
+		    (!dspp->pcc_valid ||
+		     dspp->pcc_enabled != has_active_pcc ||
+		     (has_active_pcc &&
+		      memcmp(&dspp->last_pcc, &cfg, sizeof(cfg)) != 0))) {
+			dspp->ops.setup_pcc(dspp, has_active_pcc ? &cfg : NULL);
+			dspp->pcc_valid = true;
+			dspp->pcc_enabled = has_active_pcc;
+			if (has_active_pcc)
+				dspp->last_pcc = cfg;
+			ctl->ops.update_pending_flush_dspp(ctl, dspp->idx, DPU_DSPP_PCC);
+		}
+
+		if (dspp->ops.setup_gc &&
+		    (dspp->gc_mode != want_gc_mode ||
+		     (want_gc_mode == DPU_DSPP_LUT_USER &&
+		      dspp->gc_blob_id != gc_blob_id))) {
+			if (want_gc_mode == DPU_DSPP_LUT_USER && !user_gc_lut) {
+				user_gc_lut = kzalloc(sizeof(*user_gc_lut), GFP_ATOMIC);
+				if (user_gc_lut && _dpu_crtc_get_gc_lut(state, user_gc_lut))
+					gc_lut = user_gc_lut;
+			}
+			dspp->ops.setup_gc(dspp, gc_lut);
+			dspp->gc_mode = gc_lut ? want_gc_mode : DPU_DSPP_LUT_DISABLED;
+			dspp->gc_blob_id = gc_lut ? gc_blob_id : 0;
+			ctl->ops.update_pending_flush_dspp(ctl, dspp->idx, DPU_DSPP_GC);
 		}
 	}
-	kfree(gc_lut);
+
+	kfree(user_igc_lut);
+	kfree(user_gc_lut);
 }
 
 static void dpu_crtc_atomic_begin(struct drm_crtc *crtc,
@@ -1229,6 +1341,9 @@ static void dpu_crtc_disable(struct drm_crtc *crtc,
 	cstate->bw_control = false;
 	cstate->bw_split_vote = false;
 
+	for (int i = 0; i < cstate->num_mixers; i++)
+		dpu_hw_dspp_invalidate_cache(cstate->mixers[i].hw_dspp);
+
 	if (crtc->state->event && !crtc->state->active) {
 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
 		drm_crtc_send_vblank_event(crtc, crtc->state->event);
@@ -1385,7 +1500,7 @@ static struct msm_display_topology dpu_crtc_get_topology(
 	else
 		topology.num_lm = 1;
 
-	if (crtc_state->ctm || crtc_state->gamma_lut)
+	if (crtc_state->ctm || crtc_state->gamma_lut || crtc_state->degamma_lut)
 		topology.num_dspp = topology.num_lm;
 
 	return topology;
@@ -1423,6 +1538,7 @@ static int dpu_crtc_assign_resources(struct drm_crtc *crtc,
 		return ret;
 
 	cstate = to_dpu_crtc_state(crtc_state);
+	memset(cstate->mixers, 0, sizeof(cstate->mixers));
 
 	num_ctl = dpu_rm_get_assigned_resources(&dpu_kms->rm, global_state,
 						crtc_state->crtc,
@@ -1452,7 +1568,7 @@ static int dpu_crtc_assign_resources(struct drm_crtc *crtc,
 }
 
 /**
- * dpu_crtc_check_mode_changed: check if full modeset is required
+ * dpu_crtc_check_mode_changed: check if full mode set is required
  * @old_crtc_state:	Previous CRTC state
  * @new_crtc_state:	Corresponding CRTC state to be checked
  *
@@ -1463,6 +1579,7 @@ int dpu_crtc_check_mode_changed(struct drm_crtc_state *old_crtc_state,
 {
 	struct drm_encoder *drm_enc;
 	struct drm_crtc *crtc = new_crtc_state->crtc;
+	struct dpu_crtc_state *new_dpu_cstate = to_dpu_crtc_state(new_crtc_state);
 	bool clone_mode_enabled = drm_crtc_in_clone_mode(old_crtc_state);
 	bool clone_mode_requested = drm_crtc_in_clone_mode(new_crtc_state);
 
@@ -1476,6 +1593,11 @@ int dpu_crtc_check_mode_changed(struct drm_crtc_state *old_crtc_state,
 
 	if ((clone_mode_requested && !clone_mode_enabled) ||
 	    (!clone_mode_requested && clone_mode_enabled))
+		new_crtc_state->mode_changed = true;
+
+	if ((new_crtc_state->ctm || new_crtc_state->gamma_lut ||
+	     new_crtc_state->degamma_lut) &&
+	    new_dpu_cstate->num_mixers && !new_dpu_cstate->mixers[0].hw_dspp)
 		new_crtc_state->mode_changed = true;
 
 	return 0;
@@ -1861,12 +1983,14 @@ struct drm_crtc *dpu_crtc_init(struct drm_device *dev, struct drm_plane *plane,
 	drm_crtc_helper_add(crtc, &dpu_crtc_helper_funcs);
 
 	if (dpu_kms->catalog->dspp_count) {
-		if (dpu_kms->catalog->dspp[0].sblk->gc.base) {
-			drm_mode_crtc_set_gamma_size(crtc, DPU_GAMMA_LUT_SIZE);
-			drm_crtc_enable_color_mgmt(crtc, 0, true, DPU_GAMMA_LUT_SIZE);
-		} else {
-			drm_crtc_enable_color_mgmt(crtc, 0, true, 0);
-		}
+		u32 degamma_size = dpu_kms->catalog->dspp[0].sblk->igc.len ?
+				   DPU_IGC_LUT_SIZE : 0;
+		u32 gamma_size = dpu_kms->catalog->dspp[0].sblk->gc.len ?
+				 DPU_GAMMA_LUT_SIZE : 0;
+
+		if (gamma_size)
+			drm_mode_crtc_set_gamma_size(crtc, gamma_size);
+		drm_crtc_enable_color_mgmt(crtc, degamma_size, true, gamma_size);
 	}
 
 	/* save user friendly CRTC name for later */

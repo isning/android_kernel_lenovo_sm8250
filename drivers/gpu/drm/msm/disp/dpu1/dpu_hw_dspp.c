@@ -10,10 +10,23 @@
 #include "dpu_hw_dspp.h"
 #include "dpu_kms.h"
 
+/* DSPP_IGC (v3.1: OPMODE in DSPP_n + 0x0, LUT RAM in DSPP_TOP at MDP + 0x300) */
+#define DSPP_TOP_IGC_OFFSET 0x300
+#define DSPP_TOP_IGC_LEN 0x80
+#define IGC_EN BIT(0)
+#define IGC_DIS 0
+#define IGC_INDEX_UPDATE BIT(25)
+#define IGC_DATA_MASK GENMASK(11, 0)
+#define IGC_C0_OFF 0x0
+#define IGC_C1_OFF 0x4
+#define IGC_C2_OFF 0x8
 
 /* DSPP_PCC */
 #define PCC_EN BIT(0)
 #define PCC_DIS 0
+#define PCC_RED_C_OFF 0x04
+#define PCC_GREEN_C_OFF 0x08
+#define PCC_BLUE_C_OFF 0x0C
 #define PCC_RED_R_OFF 0x10
 #define PCC_RED_G_OFF 0x1C
 #define PCC_RED_B_OFF 0x28
@@ -24,6 +37,7 @@
 #define PCC_BLUE_G_OFF 0x24
 #define PCC_BLUE_B_OFF 0x30
 
+/* DSPP_GC */
 #define GC_EN BIT(0)
 #define GC_DIS 0
 #define GC_8B_ROUND_EN BIT(1)
@@ -35,14 +49,59 @@
 #define GC_C2_INDEX_OFF 0x18
 #define GC_LUT_SWAP_OFF 0x1c
 
-static void dpu_setup_dspp_gc(struct dpu_hw_dspp *ctx, struct dpu_hw_gc_lut *gc_lut)
+static void dpu_setup_dspp_igc(struct dpu_hw_dspp *ctx,
+			       const struct dpu_hw_igc_lut *igc_lut)
+{
+	u32 base, dspp_mask, val;
+	int i;
+
+	if (!ctx || !ctx->cap->sblk->igc.len)
+		return;
+
+	base = ctx->cap->sblk->igc.base;
+	if (!igc_lut) {
+		DPU_REG_WRITE(&ctx->hw, base, IGC_DIS);
+		return;
+	}
+
+	if (ctx->idx < DSPP_0 || ctx->idx >= DSPP_MAX)
+		return;
+
+	dspp_mask = (~(0x10000000U << (ctx->idx - DSPP_0))) & 0xf0000000U;
+
+	for (i = 0; i < IGC_TBL_LEN; i++) {
+		val = (igc_lut->c0[i] & IGC_DATA_MASK) | dspp_mask;
+		if (i == 0)
+			val |= IGC_INDEX_UPDATE;
+		DPU_REG_WRITE(&ctx->hw_top, IGC_C0_OFF, val);
+	}
+	for (i = 0; i < IGC_TBL_LEN; i++) {
+		val = (igc_lut->c1[i] & IGC_DATA_MASK) | dspp_mask;
+		if (i == 0)
+			val |= IGC_INDEX_UPDATE;
+		DPU_REG_WRITE(&ctx->hw_top, IGC_C1_OFF, val);
+	}
+	for (i = 0; i < IGC_TBL_LEN; i++) {
+		val = (igc_lut->c2[i] & IGC_DATA_MASK) | dspp_mask;
+		if (i == 0)
+			val |= IGC_INDEX_UPDATE;
+		DPU_REG_WRITE(&ctx->hw_top, IGC_C2_OFF, val);
+	}
+
+	DPU_REG_WRITE(&ctx->hw, base, IGC_EN);
+}
+
+static void dpu_setup_dspp_gc(struct dpu_hw_dspp *ctx,
+			      const struct dpu_hw_gc_lut *gc_lut)
 {
 	u32 base, reg;
 	int i;
 
-	if (!ctx) return;
+	if (!ctx || !ctx->cap->sblk->gc.len)
+		return;
 	base = ctx->cap->sblk->gc.base;
-	if (!base) return;
+	if (!base)
+		return;
 	if (!gc_lut) {
 		DPU_REG_WRITE(&ctx->hw, base, GC_DIS);
 		return;
@@ -61,9 +120,8 @@ static void dpu_setup_dspp_gc(struct dpu_hw_dspp *ctx, struct dpu_hw_gc_lut *gc_
 }
 
 static void dpu_setup_dspp_pcc(struct dpu_hw_dspp *ctx,
-		struct dpu_hw_pcc_cfg *cfg)
+			       const struct dpu_hw_pcc_cfg *cfg)
 {
-
 	u32 base;
 
 	if (!ctx) {
@@ -83,6 +141,10 @@ static void dpu_setup_dspp_pcc(struct dpu_hw_dspp *ctx,
 		DPU_REG_WRITE(&ctx->hw, base, PCC_DIS);
 		return;
 	}
+
+	DPU_REG_WRITE(&ctx->hw, base + PCC_RED_C_OFF, 0);
+	DPU_REG_WRITE(&ctx->hw, base + PCC_GREEN_C_OFF, 0);
+	DPU_REG_WRITE(&ctx->hw, base + PCC_BLUE_C_OFF, 0);
 
 	DPU_REG_WRITE(&ctx->hw, base + PCC_RED_R_OFF, cfg->r.r);
 	DPU_REG_WRITE(&ctx->hw, base + PCC_RED_G_OFF, cfg->r.g);
@@ -122,13 +184,17 @@ struct dpu_hw_dspp *dpu_hw_dspp_init(struct drm_device *dev,
 
 	c->hw.blk_addr = addr + cfg->base;
 	c->hw.log_mask = DPU_DBG_MASK_DSPP;
+	c->hw_top.blk_addr = addr + DSPP_TOP_IGC_OFFSET;
+	c->hw_top.log_mask = DPU_DBG_MASK_DSPP;
 
 	/* Assign ops */
 	c->idx = cfg->id;
 	c->cap = cfg;
-	if (c->cap->sblk->pcc.base)
+	if (c->cap->sblk->igc.len)
+		c->ops.setup_igc = dpu_setup_dspp_igc;
+	if (c->cap->sblk->pcc.len)
 		c->ops.setup_pcc = dpu_setup_dspp_pcc;
-	if (c->cap->sblk->gc.base)
+	if (c->cap->sblk->gc.len)
 		c->ops.setup_gc = dpu_setup_dspp_gc;
 
 	return c;

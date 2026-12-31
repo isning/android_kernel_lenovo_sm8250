@@ -405,6 +405,8 @@ static const struct dpu_dspp_sub_blks msm8998_dspp_sblk = {
 };
 
 static const struct dpu_dspp_sub_blks sdm845_dspp_sblk = {
+	.igc = {.name = "igc", .base = 0x0,
+		.len = 0x8, .version = 0x30001},
 	.pcc = {.name = "pcc", .base = 0x1700,
 		.len = 0x90, .version = 0x40000},
 	.gc = {.name = "gc", .base = 0x17c0,
