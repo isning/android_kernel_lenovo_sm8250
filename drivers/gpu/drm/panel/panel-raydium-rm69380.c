@@ -47,28 +47,51 @@ struct rm69380_panel {
 	unsigned int vrefresh;
 };
 
+#define RM69380_NORMAL_MAX_BRIGHTNESS	2047U
+#define RM69380_HBM_MAX_BRIGHTNESS	4095U
+
 static u16 rm69380_calc_hw_dbv(u16 brightness)
 {
 	u16 hw_dbv = brightness;
 
 	if (brightness > 0) {
-		u32 floor_v = clamp_t(u32, anti_mura_floor_dbv, 1U, 2047U);
-		if (perceptual_lut && brightness < 2047) {
-			u32 q24 = ((u32)brightness << 24) / 2047U;
+		u32 floor_v = clamp_t(u32, anti_mura_floor_dbv, 1U,
+				      RM69380_NORMAL_MAX_BRIGHTNESS);
+		if (perceptual_lut && brightness < RM69380_NORMAL_MAX_BRIGHTNESS) {
+			u32 q24 = ((u32)brightness << 24) /
+				  RM69380_NORMAL_MAX_BRIGHTNESS;
 			u32 r1 = int_sqrt(q24);
 			u32 r2 = int_sqrt(r1 << 12);
 			u64 num = (u64)brightness * (u64)brightness * (u64)r2 *
-				  (u64)(2047U - floor_v);
-			u64 den = 2047ULL * 2047ULL * 4096ULL;
+				  (u64)(RM69380_NORMAL_MAX_BRIGHTNESS - floor_v);
+			u64 den = (u64)RM69380_NORMAL_MAX_BRIGHTNESS *
+				  (u64)RM69380_NORMAL_MAX_BRIGHTNESS * 4096ULL;
 			hw_dbv = (u16)clamp_t(u32,
 					      floor_v + (u32)DIV64_U64_ROUND_CLOSEST(num, den),
-					      floor_v, 2047U);
+					      floor_v, RM69380_NORMAL_MAX_BRIGHTNESS);
 		} else {
-			hw_dbv = (u16)max_t(u32, brightness, floor_v);
+			hw_dbv = (u16)clamp_t(u32, brightness, floor_v,
+					      RM69380_HBM_MAX_BRIGHTNESS);
 		}
 	}
 
 	return hw_dbv;
+}
+
+static bool rm69380_is_active_mode_switch(struct rm69380_panel *ctx)
+{
+	struct drm_connector_state *conn_state;
+	struct drm_crtc_state *crtc_state;
+
+	if (!ctx->connector || !ctx->connector->state)
+		return false;
+
+	conn_state = ctx->connector->state;
+	if (!conn_state->crtc || !conn_state->crtc->state)
+		return false;
+
+	crtc_state = conn_state->crtc->state;
+	return crtc_state->enable && crtc_state->active;
 }
 
 static unsigned int rm69380_get_target_vrefresh(struct rm69380_panel *ctx)
@@ -288,6 +311,17 @@ static int rm69380_unprepare(struct drm_panel *panel)
 		mutex_unlock(&ctx->lock);
 		return 0;
 	}
+
+	/*
+	 * Keep the command-mode panel powered and self-refreshing from GRAM
+	 * across runtime refresh-rate modesets; rm69380_enable() switches the
+	 * DDIC timing page in HS mode once the DSI link re-enables.
+	 */
+	if (rm69380_is_active_mode_switch(ctx)) {
+		mutex_unlock(&ctx->lock);
+		return 0;
+	}
+
 	ctx->prepared = false;
 
 	rm69380_off(ctx);
@@ -416,7 +450,8 @@ static int rm69380_bl_update_status(struct backlight_device *bl)
 		return -ENODEV;
 
 	mutex_lock(&ctx->lock);
-	brightness = clamp_t(u16, bl->props.brightness, 0, 2047);
+	brightness = clamp_t(u16, bl->props.brightness, 0,
+			     RM69380_HBM_MAX_BRIGHTNESS);
 	ctx->brightness = brightness;
 
 	if (!ctx->prepared) {
@@ -481,7 +516,7 @@ rm69380_create_backlight(struct mipi_dsi_device *dsi)
 	const struct backlight_properties props = {
 		.type = BACKLIGHT_RAW,
 		.brightness = 1400,
-		.max_brightness = 2047,
+		.max_brightness = RM69380_HBM_MAX_BRIGHTNESS,
 	};
 
 	return devm_backlight_device_register(dev, dev_name(dev), dev, dsi,
