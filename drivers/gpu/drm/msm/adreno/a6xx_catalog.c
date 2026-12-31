@@ -988,6 +988,7 @@ static const struct adreno_info a6xx_gpus[] = {
 			{ 1, 1 },
 			{ 2, 3 }, /* Yep, 2 and 3 are swapped! :/ */
 			{ 3, 2 },
+			{ 4, 3 },
 		),
 	}, {
 		.chip_ids = ADRENO_CHIP_IDS(0x06060001),
