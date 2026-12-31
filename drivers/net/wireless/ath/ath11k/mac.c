@@ -6,6 +6,8 @@
 
 #include <net/mac80211.h>
 #include <net/cfg80211.h>
+#include <net/netlink.h>
+#include <linux/delay.h>
 #include <linux/etherdevice.h>
 #include <linux/bitfield.h>
 #include <linux/inetdevice.h>
@@ -3718,6 +3720,10 @@ static void ath11k_mac_op_bss_info_changed(struct ieee80211_hw *hw,
 			ath11k_bss_assoc(hw, vif, info);
 		else
 			ath11k_bss_disassoc(hw, vif);
+
+		if (ar->ab->hw_params.single_pdev_only &&
+		    arvif->vdev_type == WMI_VDEV_TYPE_STA)
+			queue_work(ar->ab->workqueue, &ar->regd_update_work);
 	}
 
 	if (changed & BSS_CHANGED_TXPOWER) {
@@ -7049,6 +7055,8 @@ static int ath11k_mac_vif_unref(int buf_id, void *skb, void *ctx)
 	return 0;
 }
 
+static int ath11k_mac_vdev_stop(struct ath11k_vif *arvif);
+
 static void ath11k_mac_op_remove_interface(struct ieee80211_hw *hw,
 					   struct ieee80211_vif *vif)
 {
@@ -7073,6 +7081,22 @@ static void ath11k_mac_op_remove_interface(struct ieee80211_hw *hw,
 
 	if (arvif->vdev_type == WMI_VDEV_TYPE_STA)
 		ath11k_mac_11d_scan_stop(ar);
+
+	if (arvif->is_up) {
+		ret = ath11k_wmi_vdev_down(ar, arvif->vdev_id);
+		if (ret)
+			ath11k_warn(ab, "failed to down vdev %d on remove: %d\n",
+				    arvif->vdev_id, ret);
+		arvif->is_up = false;
+	}
+
+	if (arvif->is_started) {
+		ret = ath11k_mac_vdev_stop(arvif);
+		if (ret)
+			ath11k_warn(ab, "failed to stop vdev %d on remove: %d\n",
+				    arvif->vdev_id, ret);
+		arvif->is_started = false;
+	}
 
 	if (arvif->vdev_type == WMI_VDEV_TYPE_AP) {
 		ret = ath11k_peer_delete(ar, arvif->vdev_id, vif->addr);
@@ -7106,6 +7130,10 @@ err_vdev_del:
 	spin_unlock_bh(&ar->data_lock);
 
 	ath11k_peer_cleanup(ar, arvif->vdev_id);
+
+	if (ab->hw_params.single_pdev_only &&
+	    arvif->vdev_type == WMI_VDEV_TYPE_AP)
+		msleep(50);
 
 	ath11k_mac_vif_txmgmt_cleanup(ar, vif);
 
@@ -8214,6 +8242,14 @@ ath11k_mac_op_unassign_vif_chanctx(struct ieee80211_hw *hw,
 		return;
 	}
 
+	if (arvif->is_up) {
+		ret = ath11k_wmi_vdev_down(ar, arvif->vdev_id);
+		if (ret)
+			ath11k_warn(ab, "failed to down vdev %i during chanctx unassign: %d\n",
+				    arvif->vdev_id, ret);
+		arvif->is_up = false;
+	}
+
 	if (arvif->is_started) {
 		ret = ath11k_mac_vdev_stop(arvif);
 		if (ret)
@@ -8241,6 +8277,10 @@ ath11k_mac_op_unassign_vif_chanctx(struct ieee80211_hw *hw,
 		ath11k_mac_11d_scan_start(ar, arvif->vdev_id);
 
 	mutex_unlock(&ar->conf_mutex);
+
+	if (ab->hw_params.single_pdev_only &&
+	    arvif->vdev_type == WMI_VDEV_TYPE_STA)
+		queue_work(ab->workqueue, &ar->regd_update_work);
 }
 
 static int
@@ -8259,6 +8299,9 @@ ath11k_mac_op_switch_vif_chanctx(struct ieee80211_hw *hw,
 	ath11k_mac_update_vif_chan(ar, vifs, n_vifs);
 
 	mutex_unlock(&ar->conf_mutex);
+
+	if (ar->ab->hw_params.single_pdev_only)
+		queue_work(ar->ab->workqueue, &ar->regd_update_work);
 
 	return 0;
 }
@@ -10280,6 +10323,195 @@ void ath11k_mac_unregister(struct ath11k_base *ab)
 	ath11k_peer_rhash_tbl_destroy(ab);
 }
 
+#define ATH11K_OUI_QCA					0x001374
+#define ATH11K_QCA_NL80211_VENDOR_SUBCMD_USABLE_CHANNELS 198
+
+enum ath11k_qca_vendor_attr_usable_channels {
+	ATH11K_QCA_VENDOR_ATTR_USABLE_CHANNELS_INVALID = 0,
+	ATH11K_QCA_VENDOR_ATTR_USABLE_CHANNELS_BAND_MASK = 1,
+	ATH11K_QCA_VENDOR_ATTR_USABLE_CHANNELS_IFACE_MODE_MASK = 2,
+	ATH11K_QCA_VENDOR_ATTR_USABLE_CHANNELS_FILTER_MASK = 3,
+	ATH11K_QCA_VENDOR_ATTR_USABLE_CHANNELS_CHAN_INFO = 4,
+	ATH11K_QCA_VENDOR_ATTR_USABLE_CHANNELS_MAX = 4,
+};
+
+enum ath11k_qca_vendor_attr_chan_info {
+	ATH11K_QCA_VENDOR_ATTR_CHAN_INFO_INVALID = 0,
+	ATH11K_QCA_VENDOR_ATTR_CHAN_INFO_PRIMARY_FREQ = 1,
+	ATH11K_QCA_VENDOR_ATTR_CHAN_INFO_SEG0_FREQ = 2,
+	ATH11K_QCA_VENDOR_ATTR_CHAN_INFO_SEG1_FREQ = 3,
+	ATH11K_QCA_VENDOR_ATTR_CHAN_INFO_BANDWIDTH = 4,
+	ATH11K_QCA_VENDOR_ATTR_CHAN_INFO_IFACE_MODE_MASK = 5,
+};
+
+static const struct nla_policy
+ath11k_qca_usable_channels_policy[ATH11K_QCA_VENDOR_ATTR_USABLE_CHANNELS_MAX + 1] = {
+	[ATH11K_QCA_VENDOR_ATTR_USABLE_CHANNELS_BAND_MASK] = { .type = NLA_U32 },
+	[ATH11K_QCA_VENDOR_ATTR_USABLE_CHANNELS_IFACE_MODE_MASK] = { .type = NLA_U32 },
+	[ATH11K_QCA_VENDOR_ATTR_USABLE_CHANNELS_FILTER_MASK] = { .type = NLA_U32 },
+};
+
+static u32 ath11k_vendor_max_chan_bw(const struct ieee80211_channel *chan)
+{
+	if (chan->band == NL80211_BAND_2GHZ)
+		return NL80211_CHAN_WIDTH_20;
+
+	if (!(chan->flags & IEEE80211_CHAN_NO_80MHZ))
+		return NL80211_CHAN_WIDTH_80;
+
+	if (!(chan->flags & IEEE80211_CHAN_NO_HT40))
+		return NL80211_CHAN_WIDTH_40;
+
+	return NL80211_CHAN_WIDTH_20;
+}
+
+static int ath11k_vendor_get_usable_channels(struct wiphy *wiphy,
+					     struct wireless_dev *wdev,
+					     const void *data, int data_len)
+{
+	struct ieee80211_hw *hw = wiphy_to_ieee80211_hw(wiphy);
+	struct ath11k *ar = hw->priv;
+	struct ath11k_vif *arvif;
+	struct nlattr *tb[ATH11K_QCA_VENDOR_ATTR_USABLE_CHANNELS_MAX + 1];
+	struct nlattr *chan_list, *chan_entry;
+	struct sk_buff *skb;
+	u32 band_mask = BIT(NL80211_BAND_2GHZ) | BIT(NL80211_BAND_5GHZ) |
+			BIT(NL80211_BAND_6GHZ);
+	u32 req_iftypes = wiphy->interface_modes;
+	u32 sta_freq_2g = 0, sta_freq_5g = 0;
+	int band, i, idx = 0, ret;
+
+	if (data && data_len > 0) {
+		ret = nla_parse(tb, ATH11K_QCA_VENDOR_ATTR_USABLE_CHANNELS_MAX,
+				data, data_len,
+				ath11k_qca_usable_channels_policy, NULL);
+		if (ret)
+			return ret;
+
+		if (tb[ATH11K_QCA_VENDOR_ATTR_USABLE_CHANNELS_BAND_MASK])
+			band_mask = nla_get_u32(
+				tb[ATH11K_QCA_VENDOR_ATTR_USABLE_CHANNELS_BAND_MASK]);
+		if (tb[ATH11K_QCA_VENDOR_ATTR_USABLE_CHANNELS_IFACE_MODE_MASK])
+			req_iftypes = nla_get_u32(
+				tb[ATH11K_QCA_VENDOR_ATTR_USABLE_CHANNELS_IFACE_MODE_MASK]);
+	}
+
+	mutex_lock(&ar->conf_mutex);
+	list_for_each_entry(arvif, &ar->arvifs, list) {
+		struct ieee80211_chanctx_conf *ctx;
+		const struct ieee80211_channel *ch = NULL;
+
+		if (arvif->vdev_type != WMI_VDEV_TYPE_STA ||
+		    arvif->vdev_subtype != WMI_VDEV_SUBTYPE_NONE)
+			continue;
+
+		rcu_read_lock();
+		ctx = rcu_dereference(arvif->vif->bss_conf.chanctx_conf);
+		if (ctx && ctx->def.chan)
+			ch = ctx->def.chan;
+		else if (arvif->is_started && arvif->chanctx.def.chan)
+			ch = arvif->chanctx.def.chan;
+
+		if (ch) {
+			if (ch->band == NL80211_BAND_2GHZ)
+				sta_freq_2g = ch->center_freq;
+			else if (ch->band == NL80211_BAND_5GHZ)
+				sta_freq_5g = ch->center_freq;
+		}
+		rcu_read_unlock();
+	}
+	mutex_unlock(&ar->conf_mutex);
+
+	skb = cfg80211_vendor_cmd_alloc_reply_skb(wiphy, 4096);
+	if (!skb)
+		return -ENOMEM;
+
+	chan_list = nla_nest_start(skb,
+				   ATH11K_QCA_VENDOR_ATTR_USABLE_CHANNELS_CHAN_INFO);
+	if (!chan_list) {
+		kfree_skb(skb);
+		return -ENOBUFS;
+	}
+
+	for (band = 0; band < NUM_NL80211_BANDS; band++) {
+		struct ieee80211_supported_band *sband;
+
+		if (!(band_mask & BIT(band)))
+			continue;
+
+		sband = wiphy->bands[band];
+		if (!sband)
+			continue;
+
+		for (i = 0; i < sband->n_channels; i++) {
+			const struct ieee80211_channel *chan = &sband->channels[i];
+			u32 chan_iftypes = req_iftypes & wiphy->interface_modes;
+
+			if (chan->flags & IEEE80211_CHAN_DISABLED)
+				continue;
+
+			if (chan->flags & (IEEE80211_CHAN_NO_IR |
+					   IEEE80211_CHAN_RADAR))
+				chan_iftypes &= ~(BIT(NL80211_IFTYPE_AP) |
+						  BIT(NL80211_IFTYPE_P2P_GO));
+
+			/* Enforce same-band STA+SAP/P2P_GO SCC on single-pdev
+			 * dual-MAC chips (e.g. QCA6390 gWlanMccToSccSwitchMode=3).
+			 */
+			if (ar->ab->hw_params.single_pdev_only) {
+				if (band == NL80211_BAND_5GHZ && sta_freq_5g &&
+				    chan->center_freq != sta_freq_5g)
+					chan_iftypes &= ~(BIT(NL80211_IFTYPE_AP) |
+							  BIT(NL80211_IFTYPE_P2P_GO));
+				if (band == NL80211_BAND_2GHZ && sta_freq_2g &&
+				    chan->center_freq != sta_freq_2g)
+					chan_iftypes &= ~(BIT(NL80211_IFTYPE_AP) |
+							  BIT(NL80211_IFTYPE_P2P_GO));
+			}
+
+			if (!chan_iftypes)
+				continue;
+
+			chan_entry = nla_nest_start(skb, idx++);
+			if (!chan_entry)
+				goto nla_put_failure;
+
+			if (nla_put_u32(skb,
+					ATH11K_QCA_VENDOR_ATTR_CHAN_INFO_PRIMARY_FREQ,
+					chan->center_freq) ||
+			    nla_put_u32(skb,
+					ATH11K_QCA_VENDOR_ATTR_CHAN_INFO_BANDWIDTH,
+					ath11k_vendor_max_chan_bw(chan)) ||
+			    nla_put_u32(skb,
+					ATH11K_QCA_VENDOR_ATTR_CHAN_INFO_IFACE_MODE_MASK,
+					chan_iftypes))
+				goto nla_put_failure;
+
+			nla_nest_end(skb, chan_entry);
+		}
+	}
+
+	nla_nest_end(skb, chan_list);
+	return cfg80211_vendor_cmd_reply(skb);
+
+nla_put_failure:
+	kfree_skb(skb);
+	return -ENOBUFS;
+}
+
+static const struct wiphy_vendor_command ath11k_vendor_commands[] = {
+	{
+		.info = {
+			.vendor_id = ATH11K_OUI_QCA,
+			.subcmd = ATH11K_QCA_NL80211_VENDOR_SUBCMD_USABLE_CHANNELS,
+		},
+		.flags = 0,
+		.doit = ath11k_vendor_get_usable_channels,
+		.policy = ath11k_qca_usable_channels_policy,
+		.maxattr = ATH11K_QCA_VENDOR_ATTR_USABLE_CHANNELS_MAX,
+	},
+};
+
 static int __ath11k_mac_register(struct ath11k *ar)
 {
 	struct ath11k_base *ab = ar->ab;
@@ -10474,6 +10706,9 @@ static int __ath11k_mac_register(struct ath11k *ar)
 	if (test_bit(WMI_TLV_SERVICE_BIOS_SAR_SUPPORT, ar->ab->wmi_ab.svc_map) &&
 	    ab->hw_params.bios_sar_capa)
 		ar->hw->wiphy->sar_capa = ab->hw_params.bios_sar_capa;
+
+	ar->hw->wiphy->vendor_commands = ath11k_vendor_commands;
+	ar->hw->wiphy->n_vendor_commands = ARRAY_SIZE(ath11k_vendor_commands);
 
 	ret = ieee80211_register_hw(ar->hw);
 	if (ret) {

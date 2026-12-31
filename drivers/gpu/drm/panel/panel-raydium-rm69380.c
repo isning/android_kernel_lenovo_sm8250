@@ -12,13 +12,13 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 
-static uint anti_mura_floor_dbv = 36;
+static uint anti_mura_floor_dbv = 18;
 module_param(anti_mura_floor_dbv, uint, 0644);
-MODULE_PARM_DESC(anti_mura_floor_dbv, "Minimum hardware DBV floor to avoid Band-3 OLED cloth-grain Mura (default: 36)");
+MODULE_PARM_DESC(anti_mura_floor_dbv, "Minimum hardware DBV floor to avoid Band-3 OLED cloth-grain Mura (default: 18)");
 
-static bool perceptual_lut = true;
+static bool perceptual_lut = false;
 module_param(perceptual_lut, bool, 0644);
-MODULE_PARM_DESC(perceptual_lut, "Map backlight slider via CIE perceptual gamma=2.25 curve (default: true)");
+MODULE_PARM_DESC(perceptual_lut, "Map backlight slider via CIE perceptual gamma=2.25 curve (default: false; Android DisplayDeviceConfig handles nits spline)");
 #include <linux/of.h>
 #include <linux/of_device.h>
 #include <linux/of_graph.h>
