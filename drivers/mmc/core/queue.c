@@ -357,7 +357,11 @@ static struct gendisk *mmc_alloc_disk(struct mmc_queue *mq,
 	};
 	struct gendisk *disk;
 
-	if (mmc_card_can_erase(card))
+	/*
+	 * Full-card CMD38 erase during userspace mkfs BLKDISCARD can stall
+	 * removable SD controllers past the 60s Android watchdog timeout.
+	 */
+	if (mmc_card_can_erase(card) && !mmc_card_sd(card))
 		mmc_queue_setup_discard(card, &lim);
 
 	lim.max_hw_sectors = min(host->max_blk_count, host->max_req_size / 512);
