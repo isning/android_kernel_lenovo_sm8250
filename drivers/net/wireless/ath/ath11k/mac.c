@@ -7,7 +7,6 @@
 #include <net/mac80211.h>
 #include <net/cfg80211.h>
 #include <net/netlink.h>
-#include <linux/delay.h>
 #include <linux/etherdevice.h>
 #include <linux/bitfield.h>
 #include <linux/inetdevice.h>
@@ -1744,8 +1743,9 @@ static void ath11k_control_beaconing(struct ath11k_vif *arvif,
 	ret = ath11k_wmi_vdev_up(arvif->ar, arvif->vdev_id, arvif->aid,
 				 arvif->bssid,
 				 tx_arvif ? tx_arvif->bssid : NULL,
-				 info->bssid_index,
-				 1 << info->bssid_indicator);
+				 tx_arvif ? info->bssid_index : 0,
+				 info->bssid_indicator ?
+				 (1 << info->bssid_indicator) : 0);
 	if (ret) {
 		ath11k_warn(ar->ab, "failed to bring up vdev %d: %i\n",
 			    arvif->vdev_id, ret);
@@ -3720,10 +3720,6 @@ static void ath11k_mac_op_bss_info_changed(struct ieee80211_hw *hw,
 			ath11k_bss_assoc(hw, vif, info);
 		else
 			ath11k_bss_disassoc(hw, vif);
-
-		if (ar->ab->hw_params.single_pdev_only &&
-		    arvif->vdev_type == WMI_VDEV_TYPE_STA)
-			queue_work(ar->ab->workqueue, &ar->regd_update_work);
 	}
 
 	if (changed & BSS_CHANGED_TXPOWER) {
@@ -7082,23 +7078,26 @@ static void ath11k_mac_op_remove_interface(struct ieee80211_hw *hw,
 	if (arvif->vdev_type == WMI_VDEV_TYPE_STA)
 		ath11k_mac_11d_scan_stop(ar);
 
-	if (arvif->is_up) {
-		ret = ath11k_wmi_vdev_down(ar, arvif->vdev_id);
-		if (ret)
-			ath11k_warn(ab, "failed to down vdev %d on remove: %d\n",
-				    arvif->vdev_id, ret);
-		arvif->is_up = false;
-	}
-
-	if (arvif->is_started) {
-		ret = ath11k_mac_vdev_stop(arvif);
-		if (ret)
-			ath11k_warn(ab, "failed to stop vdev %d on remove: %d\n",
-				    arvif->vdev_id, ret);
-		arvif->is_started = false;
-	}
-
 	if (arvif->vdev_type == WMI_VDEV_TYPE_AP) {
+		if (arvif->is_up) {
+			ret = ath11k_wmi_vdev_down(ar, arvif->vdev_id);
+			if (ret)
+				ath11k_warn(ab, "failed to down vdev %d on remove: %d\n",
+					    arvif->vdev_id, ret);
+			arvif->is_up = false;
+		}
+
+		if (arvif->is_started) {
+			ret = ath11k_mac_vdev_stop(arvif);
+			if (ret)
+				ath11k_warn(ab, "failed to stop vdev %d on remove: %d\n",
+					    arvif->vdev_id, ret);
+			arvif->is_started = false;
+		}
+
+		ath11k_clear_peer_keys(arvif, vif->addr);
+		ath11k_mac_vif_txmgmt_cleanup(ar, vif);
+
 		ret = ath11k_peer_delete(ar, arvif->vdev_id, vif->addr);
 		if (ret)
 			ath11k_warn(ab, "failed to submit AP self-peer removal on vdev %d: %d\n",
@@ -7130,10 +7129,6 @@ err_vdev_del:
 	spin_unlock_bh(&ar->data_lock);
 
 	ath11k_peer_cleanup(ar, arvif->vdev_id);
-
-	if (ab->hw_params.single_pdev_only &&
-	    arvif->vdev_type == WMI_VDEV_TYPE_AP)
-		msleep(50);
 
 	ath11k_mac_vif_txmgmt_cleanup(ar, vif);
 
@@ -7563,8 +7558,9 @@ ath11k_mac_update_vif_chan(struct ath11k *ar,
 		ret = ath11k_wmi_vdev_up(arvif->ar, arvif->vdev_id, arvif->aid,
 					 arvif->bssid,
 					 tx_arvif ? tx_arvif->bssid : NULL,
-					 arvif->vif->bss_conf.bssid_index,
-					 1 << arvif->vif->bss_conf.bssid_indicator);
+					 tx_arvif ? arvif->vif->bss_conf.bssid_index : 0,
+					 arvif->vif->bss_conf.bssid_indicator ?
+					 (1 << arvif->vif->bss_conf.bssid_indicator) : 0);
 		if (ret) {
 			ath11k_warn(ab, "failed to bring vdev up %d: %d\n",
 				    arvif->vdev_id, ret);
@@ -8242,14 +8238,6 @@ ath11k_mac_op_unassign_vif_chanctx(struct ieee80211_hw *hw,
 		return;
 	}
 
-	if (arvif->is_up) {
-		ret = ath11k_wmi_vdev_down(ar, arvif->vdev_id);
-		if (ret)
-			ath11k_warn(ab, "failed to down vdev %i during chanctx unassign: %d\n",
-				    arvif->vdev_id, ret);
-		arvif->is_up = false;
-	}
-
 	if (arvif->is_started) {
 		ret = ath11k_mac_vdev_stop(arvif);
 		if (ret)
@@ -8277,10 +8265,6 @@ ath11k_mac_op_unassign_vif_chanctx(struct ieee80211_hw *hw,
 		ath11k_mac_11d_scan_start(ar, arvif->vdev_id);
 
 	mutex_unlock(&ar->conf_mutex);
-
-	if (ab->hw_params.single_pdev_only &&
-	    arvif->vdev_type == WMI_VDEV_TYPE_STA)
-		queue_work(ab->workqueue, &ar->regd_update_work);
 }
 
 static int
@@ -8299,9 +8283,6 @@ ath11k_mac_op_switch_vif_chanctx(struct ieee80211_hw *hw,
 	ath11k_mac_update_vif_chan(ar, vifs, n_vifs);
 
 	mutex_unlock(&ar->conf_mutex);
-
-	if (ar->ab->hw_params.single_pdev_only)
-		queue_work(ar->ab->workqueue, &ar->regd_update_work);
 
 	return 0;
 }
