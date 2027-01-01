@@ -270,6 +270,26 @@ bool dpu_encoder_needs_periph_flush(struct dpu_encoder_phys *phys_enc)
 	       msm_dp_needs_periph_flush(priv->kms->dp[disp_info->h_tile_instance[0]], mode);
 }
 
+void dpu_encoder_flush_periph(struct drm_encoder *drm_enc)
+{
+	struct dpu_encoder_virt *dpu_enc;
+	struct dpu_encoder_phys *master;
+
+	if (!drm_enc)
+		return;
+
+	dpu_enc = to_dpu_encoder_virt(drm_enc);
+	mutex_lock(&dpu_enc->enc_lock);
+	master = dpu_enc->cur_master;
+	if (dpu_enc->enabled && master &&
+	    master->enable_state != DPU_ENC_DISABLED &&
+	    master->hw_ctl && master->hw_intf &&
+	    master->hw_ctl->ops.flush_periph_now)
+		master->hw_ctl->ops.flush_periph_now(master->hw_ctl,
+						     master->hw_intf->idx);
+	mutex_unlock(&dpu_enc->enc_lock);
+}
+
 /**
  * dpu_encoder_is_widebus_enabled - return bool value if widebus is enabled
  * @drm_enc:    Pointer to previously created drm encoder structure

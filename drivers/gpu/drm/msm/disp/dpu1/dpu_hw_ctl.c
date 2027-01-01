@@ -349,6 +349,13 @@ static void dpu_hw_ctl_update_pending_flush_periph_v1(struct dpu_hw_ctl *ctx,
 	ctx->pending_flush_mask |= BIT(PERIPH_IDX);
 }
 
+static void dpu_hw_ctl_flush_periph_now_v1(struct dpu_hw_ctl *ctx,
+					   enum dpu_intf intf)
+{
+	DPU_REG_WRITE(&ctx->hw, CTL_PERIPH_FLUSH, BIT(intf - INTF_0));
+	DPU_REG_WRITE(&ctx->hw, CTL_FLUSH, BIT(PERIPH_IDX));
+}
+
 static void dpu_hw_ctl_update_pending_flush_merge_3d_v1(struct dpu_hw_ctl *ctx,
 		enum dpu_merge_3d merge_3d)
 {
@@ -827,6 +834,8 @@ struct dpu_hw_ctl *dpu_hw_ctl_init(struct drm_device *dev,
 
 		c->ops.update_pending_flush_periph =
 			dpu_hw_ctl_update_pending_flush_periph_v1;
+		c->ops.flush_periph_now =
+			dpu_hw_ctl_flush_periph_now_v1;
 
 		c->ops.update_pending_flush_merge_3d =
 			dpu_hw_ctl_update_pending_flush_merge_3d_v1;

@@ -146,6 +146,14 @@ struct dpu_hw_ctl_ops {
 					    enum dpu_intf blk);
 
 	/**
+	 * Immediately write CTL_PERIPH_FLUSH and CTL_FLUSH(BIT(PERIPH_IDX))
+	 * without mutating cached plane flush masks, allowing out-of-band
+	 * DP audio/SDP latch on static Video-Mode CRTCs.
+	 */
+	void (*flush_periph_now)(struct dpu_hw_ctl *ctx,
+				 enum dpu_intf blk);
+
+	/**
 	 * OR in the given flushbits to the cached pending_(merge_3d_)flush_mask
 	 * No effect on hardware
 	 * @ctx       : ctl path ctx pointer

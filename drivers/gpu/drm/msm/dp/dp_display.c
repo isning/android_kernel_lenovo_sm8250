@@ -18,6 +18,7 @@
 
 #include "msm_drv.h"
 #include "msm_kms.h"
+#include "disp/dpu1/dpu_encoder.h"
 #include "dp_ctrl.h"
 #include "dp_aux.h"
 #include "dp_reg.h"
@@ -1703,6 +1704,22 @@ void msm_dp_pps_flush(struct msm_dp *msm_dp_display)
 	dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
 	if (dp->panel && dp->panel->msm_dp_mode.dsc_en)
 		msm_dp_panel_pps_flush(dp->panel);
+}
+
+void msm_dp_display_flush_audio_sdp(struct msm_dp *msm_dp_display,
+				    struct drm_encoder *encoder)
+{
+	struct msm_dp_display_private *dp;
+
+	if (!msm_dp_display || !msm_dp_display->power_on)
+		return;
+
+	dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
+	if (dp->panel)
+		dp->panel->sdp_flush_pending = true;
+
+	if (encoder)
+		dpu_encoder_flush_periph(encoder);
 }
 
 u32 msm_dp_get_active_bpc(const struct msm_dp *msm_dp_display)

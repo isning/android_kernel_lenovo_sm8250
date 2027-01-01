@@ -6,6 +6,7 @@
 
 #define pr_fmt(fmt)	"[drm-dp] %s: " fmt, __func__
 
+#include <linux/delay.h>
 #include <linux/platform_device.h>
 
 #include <drm/display/drm_dp_helper.h>
@@ -157,6 +158,8 @@ static void msm_dp_audio_config_sdp(struct msm_dp_audio_private *audio)
 	drm_dbg_dp(audio->drm_dev, "sdp_cfg2 = 0x%x\n", sdp_cfg2);
 
 	msm_dp_write_link(audio, MMSS_DP_SDP_CFG2, sdp_cfg2);
+	msm_dp_write_link(audio, MMSS_DP_SDP_CFG3, UPDATE_SDP);
+	msm_dp_write_link(audio, MMSS_DP_SDP_CFG3, 0x0);
 }
 
 static void msm_dp_audio_setup_sdp(struct msm_dp_audio_private *audio)
@@ -295,14 +298,30 @@ int msm_dp_audio_prepare(struct drm_bridge *bridge,
 		goto end;
 	}
 
+	if (msm_dp_display->audio_enabled &&
+	    audio->channels == params->channels &&
+	    (msm_dp_read_link(audio, MMSS_DP_AUDIO_CFG) & BIT(0)))
+		goto end;
+
 	audio->channels = params->channels;
 
 	msm_dp_audio_setup_sdp(audio);
 	msm_dp_audio_setup_acr(audio);
 	msm_dp_audio_safe_to_exit_level(audio);
 	msm_dp_audio_enable(audio, true);
-	msm_dp_display_signal_audio_start(msm_dp_display);
-	msm_dp_display->audio_enabled = true;
+	msm_dp_display_flush_audio_sdp(msm_dp_display, bridge->encoder);
+	if (!msm_dp_display->audio_enabled) {
+		msm_dp_display_signal_audio_start(msm_dp_display);
+		msm_dp_display->audio_enabled = true;
+	}
+	/*
+	 * On SM8250 DP v1.2 in SDE_PERIPH_UPDATE mode, MMSS_DP_AUDIO_CFG and
+	 * MMSS_DP_SDP_CFG latch on the next VBlank after CTL_PERIPH_FLUSH.
+	 * Wait one 60 Hz frame (~18 ms, >= 1 VBlank at 60-160 Hz) so MDSS_DP
+	 * is ready to assert the LPASS_HDMITX hardware start-ack when ADSP
+	 * receives AFE_PORT_CMD_DEVICE_START (0x100e5) for port 0x6020.
+	 */
+	usleep_range(18000, 20000);
 
 end:
 	return rc;
@@ -332,13 +351,19 @@ void msm_dp_audio_shutdown(struct drm_bridge *bridge,
 	if (!msm_dp_display->audio_enabled)
 		return;
 
-	msm_dp_audio_enable(audio, false);
-	{
-		u32 sdp_cfg = msm_dp_read_link(audio, MMSS_DP_SDP_CFG);
+	if (msm_dp_display->power_on) {
+		msm_dp_audio_enable(audio, false);
+		{
+			u32 sdp_cfg = msm_dp_read_link(audio, MMSS_DP_SDP_CFG);
 
-		sdp_cfg &= ~(BIT(1) | BIT(2) | BIT(5) | BIT(6) | BIT(20));
-		msm_dp_write_link(audio, MMSS_DP_SDP_CFG, sdp_cfg);
+			sdp_cfg &= ~(BIT(1) | BIT(2) | BIT(5) | BIT(6) | BIT(20));
+			msm_dp_write_link(audio, MMSS_DP_SDP_CFG, sdp_cfg);
+			msm_dp_write_link(audio, MMSS_DP_SDP_CFG3, UPDATE_SDP);
+			msm_dp_write_link(audio, MMSS_DP_SDP_CFG3, 0x0);
+		}
+		msm_dp_display_flush_audio_sdp(msm_dp_display, bridge->encoder);
 	}
+	msm_dp_display->audio_enabled = false;
 	/* signal the dp display to safely shutdown clocks */
 	msm_dp_display_signal_audio_complete(msm_dp_display);
 }
