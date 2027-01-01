@@ -23,9 +23,6 @@
 #include "vdec.h"
 #include "pm_helpers.h"
 
-static bool visible_capture_sizeimage;
-module_param(visible_capture_sizeimage, bool, 0644);
-
 static void *vdec_eos_va;
 static dma_addr_t vdec_eos_da;
 
@@ -229,17 +226,11 @@ vdec_try_fmt_common(struct venus_inst *inst, struct v4l2_format *f)
 					   pixmp->height);
 
 	if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
-		unsigned int stride = pixmp->width;
-
-		if (pixmp->pixelformat == V4L2_PIX_FMT_P010)
-			stride *= 2;
-
 		pfmt[0].sizeimage = szimage;
-		if (visible_capture_sizeimage && (pixmp->pixelformat == V4L2_PIX_FMT_NV12 || pixmp->pixelformat == V4L2_PIX_FMT_NV21)) {
-			unsigned int plane_stride = ALIGN(pixmp->width, 128);
-			pfmt[0].sizeimage = plane_stride * ALIGN(pixmp->height, 32) + plane_stride * ALIGN((pixmp->height + 1) >> 1, 16);
-		}
-		pfmt[0].bytesperline = ALIGN(stride, 128);
+		if (pixmp->pixelformat == V4L2_PIX_FMT_P010)
+			pfmt[0].bytesperline = ALIGN(pixmp->width * 2, 256);
+		else
+			pfmt[0].bytesperline = ALIGN(pixmp->width, 128);
 	} else {
 		pfmt[0].sizeimage = clamp_t(u32, pfmt[0].sizeimage, 0, SZ_8M);
 		pfmt[0].sizeimage = max(pfmt[0].sizeimage, szimage);
