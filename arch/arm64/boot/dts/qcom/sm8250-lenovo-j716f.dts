@@ -7,6 +7,7 @@
 
 #include <dt-bindings/arm/qcom,ids.h>
 #include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/leds/common.h>
 #include <dt-bindings/interconnect/qcom,icc.h>
 #include <dt-bindings/sound/qcom,q6afe.h>
 #include <dt-bindings/sound/qcom,q6asm.h>
@@ -162,11 +163,21 @@
 
 		ramoops@1ff800000 {
 			compatible = "ramoops";
-			reg = <0x1 0xff800000 0x0 0x800000>;
+			reg = <0x1 0xff800000 0x0 0x7f0000>;
 			record-size = <0x20000>;
 			console-size = <0x200000>;
 			no-map;
 		};
+
+		reboot_escrow_mem: reboot-escrow@1ffff0000 {
+			reg = <0x1 0xffff0000 0x0 0x10000>;
+			no-map;
+		};
+	};
+
+	reboot-escrow {
+		compatible = "linux,reboot-escrow-ram";
+		memory-region = <&reboot_escrow_mem>;
 	};
 
 	vph_pwr: regulator-vph-pwr {
@@ -1159,6 +1170,7 @@
 		dvdd-supply = <&vreg_l1f_1p2>;
 		dovdd-supply = <&vreg_l7f_1p8>;
 		lens-focus = <&ov13b10_vcm>;
+		flash-leds = <&rear_flash>;
 
 		clocks = <&camcc CAM_CC_MCLK0_CLK>;
 		clock-frequency = <19200000>;
@@ -1173,9 +1185,13 @@
 	};
 
 	ov13b10_vcm: camera-lens@c {
-		compatible = "dongwoon,dw9714";
+		compatible = "dongwoon,dw9763", "dongwoon,dw9768";
 		reg = <0x0c>;
-		vcc-supply = <&vreg_l7c_2p85>;
+		vin-supply = <&vreg_l7f_1p8>;
+		vdd-supply = <&vreg_l7c_2p85>;
+		dongwoon,aac-mode = <2>;
+		dongwoon,clock-presc = <1>;
+		dongwoon,aac-timing = <0x3f>;
 	};
 };
 
@@ -2163,5 +2179,18 @@
 &dp_opp_table {
 	opp-810000000 {
 		required-opps = <&rpmhpd_opp_turbo_l1>;
+	};
+};
+
+&pm8150l_flash {
+	status = "okay";
+
+	rear_flash: led-0 {
+		function = LED_FUNCTION_FLASH;
+		color = <LED_COLOR_ID_WHITE>;
+		led-sources = <1 2>;
+		led-max-microamp = <600000>;
+		flash-max-microamp = <2000000>;
+		flash-max-timeout-us = <1280000>;
 	};
 };
