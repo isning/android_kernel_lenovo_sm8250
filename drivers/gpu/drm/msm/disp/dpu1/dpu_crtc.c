@@ -1254,6 +1254,7 @@ static struct drm_crtc_state *dpu_crtc_duplicate_state(struct drm_crtc *crtc)
 
 	/* duplicate base helper */
 	__drm_atomic_helper_crtc_duplicate_state(crtc, &cstate->base);
+	cstate->seamless_mode_changed = false;
 
 	return &cstate->base;
 }
@@ -1603,9 +1604,70 @@ int dpu_crtc_check_mode_changed(struct drm_crtc_state *old_crtc_state,
 	return 0;
 }
 
+static bool dpu_crtc_can_seamless_mode_switch(struct drm_crtc *crtc,
+					      struct drm_crtc_state *old_crtc_state,
+					      struct drm_crtc_state *new_crtc_state)
+{
+	const struct dpu_crtc_state *cstate = to_dpu_crtc_state(new_crtc_state);
+	const struct drm_display_mode *old_adj = &old_crtc_state->adjusted_mode;
+	const struct drm_display_mode *new_adj = &new_crtc_state->adjusted_mode;
+	struct drm_encoder *drm_enc;
+	u32 i;
+
+	if (new_crtc_state->active_changed || new_crtc_state->connectors_changed)
+		return false;
+
+	if (!old_crtc_state->enable || !new_crtc_state->enable ||
+	    !old_crtc_state->active || !new_crtc_state->active)
+		return false;
+
+	if (old_crtc_state->self_refresh_active || new_crtc_state->self_refresh_active)
+		return false;
+
+	if (!new_crtc_state->encoder_mask ||
+	    old_crtc_state->encoder_mask != new_crtc_state->encoder_mask)
+		return false;
+
+	if (drm_crtc_in_clone_mode(old_crtc_state) ||
+	    drm_crtc_in_clone_mode(new_crtc_state))
+		return false;
+
+	if (!cstate->num_mixers)
+		return false;
+
+	if (new_crtc_state->ctm || new_crtc_state->gamma_lut ||
+	    new_crtc_state->degamma_lut) {
+		for (i = 0; i < cstate->num_mixers; i++)
+			if (!cstate->mixers[i].hw_dspp)
+				return false;
+	}
+
+	if (old_adj->hdisplay != new_adj->hdisplay ||
+	    old_adj->hsync_start != new_adj->hsync_start ||
+	    old_adj->hsync_end != new_adj->hsync_end ||
+	    old_adj->htotal != new_adj->htotal ||
+	    old_adj->vdisplay != new_adj->vdisplay ||
+	    old_adj->vsync_start != new_adj->vsync_start ||
+	    old_adj->vsync_end != new_adj->vsync_end ||
+	    old_adj->vtotal != new_adj->vtotal ||
+	    old_adj->flags != new_adj->flags ||
+	    old_adj->clock == new_adj->clock)
+		return false;
+
+	drm_for_each_encoder_mask(drm_enc, crtc->dev, new_crtc_state->encoder_mask) {
+		if (!dpu_encoder_can_seamless_mode_switch(drm_enc) ||
+		    dpu_encoder_needs_modeset(drm_enc, new_crtc_state->state))
+			return false;
+	}
+
+	return true;
+}
+
 static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 		struct drm_atomic_state *state)
 {
+	struct drm_crtc_state *old_crtc_state = drm_atomic_get_old_crtc_state(state,
+									      crtc);
 	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state,
 									  crtc);
 	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
@@ -1617,6 +1679,13 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 	int rc = 0;
 
 	bool needs_dirtyfb = dpu_crtc_needs_dirtyfb(crtc_state);
+
+	cstate->seamless_mode_changed = false;
+	if (crtc_state->mode_changed &&
+	    dpu_crtc_can_seamless_mode_switch(crtc, old_crtc_state, crtc_state)) {
+		crtc_state->mode_changed = false;
+		cstate->seamless_mode_changed = true;
+	}
 
 	/* don't reallocate resources if only ACTIVE has beeen changed */
 	if (crtc_state->mode_changed || crtc_state->connectors_changed) {

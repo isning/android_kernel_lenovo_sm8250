@@ -89,6 +89,11 @@ void dpu_encoder_update_topology(struct drm_encoder *drm_enc,
 
 bool dpu_encoder_needs_modeset(struct drm_encoder *drm_enc, struct drm_atomic_state *state);
 
+bool dpu_encoder_can_seamless_mode_switch(struct drm_encoder *drm_enc);
+
+void dpu_encoder_seamless_mode_set(struct drm_encoder *drm_enc,
+				   struct drm_crtc_state *crtc_state);
+
 void dpu_encoder_prepare_wb_job(struct drm_encoder *drm_enc,
 		struct drm_writeback_job *job);
 

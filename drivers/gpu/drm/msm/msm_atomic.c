@@ -245,6 +245,8 @@ void msm_atomic_commit_tail(struct drm_atomic_state *state)
 	 * Push atomic updates down to hardware:
 	 */
 	drm_atomic_helper_commit_modeset_disables(dev, state);
+	if (kms->funcs->commit_seamless_modeset)
+		kms->funcs->commit_seamless_modeset(kms, state);
 	drm_atomic_helper_commit_planes(dev, state, 0);
 	drm_atomic_helper_commit_modeset_enables(dev, state);
 

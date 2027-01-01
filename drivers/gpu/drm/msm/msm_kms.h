@@ -75,6 +75,13 @@ struct msm_kms_funcs {
 	void (*prepare_commit)(struct msm_kms *kms, struct drm_atomic_state *state);
 
 	/**
+	 * Commit in-place seamless timing changes (fastset) without tearing
+	 * down active encoders, bridges, or panel backlights.
+	 */
+	void (*commit_seamless_modeset)(struct msm_kms *kms,
+					struct drm_atomic_state *state);
+
+	/**
 	 * Flush an atomic commit.  This is called after the hardware
 	 * updates have already been pushed down to effected planes/
 	 * crtcs/encoders/connectors.

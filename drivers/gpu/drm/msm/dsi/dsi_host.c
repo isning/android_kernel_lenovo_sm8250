@@ -172,6 +172,7 @@ struct msm_dsi_host {
 	unsigned int lanes;
 	enum mipi_dsi_pixel_format format;
 	unsigned long mode_flags;
+	unsigned long hs_rate;
 
 	/* lane data parsed via DT */
 	int dlane_swap;
@@ -632,9 +633,10 @@ dsi_adjust_pclk_for_compression(const struct drm_display_mode *mode,
 	return mult_frac(mode->clock * 1000u, new_htotal, mode->htotal);
 }
 
-static unsigned long dsi_get_pclk_rate(const struct drm_display_mode *mode,
-		const struct drm_dsc_config *dsc, bool is_bonded_dsi)
+static unsigned long dsi_get_pclk_rate(struct msm_dsi_host *msm_host,
+		const struct drm_display_mode *mode, bool is_bonded_dsi)
 {
+	const struct drm_dsc_config *dsc = msm_host->dsc;
 	unsigned long pclk_rate;
 
 	pclk_rate = mode->clock * 1000u;
@@ -651,6 +653,23 @@ static unsigned long dsi_get_pclk_rate(const struct drm_display_mode *mode,
 	if (is_bonded_dsi)
 		pclk_rate /= 2;
 
+	/*
+	 * Command-mode panels burst frame transfers into panel GRAM at the
+	 * panel's high-speed lane rate and return to LP-11 between frames, so
+	 * keep the PHY PLL fast enough for seamless runtime refresh switches.
+	 */
+	if (!(msm_host->mode_flags & MIPI_DSI_MODE_VIDEO) && msm_host->hs_rate) {
+		u32 bpp = mipi_dsi_pixel_format_to_bpp(msm_host->format);
+
+		if (bpp > 0 && msm_host->lanes > 0) {
+			unsigned long hs_pclk =
+				div_u64((u64)msm_host->hs_rate * msm_host->lanes,
+					bpp);
+
+			pclk_rate = max(pclk_rate, hs_pclk);
+		}
+	}
+
 	return pclk_rate;
 }
 
@@ -660,7 +679,7 @@ unsigned long dsi_byte_clk_get_rate(struct mipi_dsi_host *host, bool is_bonded_d
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 	u8 lanes = msm_host->lanes;
 	u32 bpp = mipi_dsi_pixel_format_to_bpp(msm_host->format);
-	unsigned long pclk_rate = dsi_get_pclk_rate(mode, msm_host->dsc, is_bonded_dsi);
+	unsigned long pclk_rate = dsi_get_pclk_rate(msm_host, mode, is_bonded_dsi);
 	unsigned long pclk_bpp;
 
 	if (lanes == 0) {
@@ -679,7 +698,8 @@ unsigned long dsi_byte_clk_get_rate(struct mipi_dsi_host *host, bool is_bonded_d
 
 static void dsi_calc_pclk(struct msm_dsi_host *msm_host, bool is_bonded_dsi)
 {
-	msm_host->pixel_clk_rate = dsi_get_pclk_rate(msm_host->mode, msm_host->dsc, is_bonded_dsi);
+	msm_host->pixel_clk_rate = dsi_get_pclk_rate(msm_host, msm_host->mode,
+						     is_bonded_dsi);
 	msm_host->byte_clk_rate = dsi_byte_clk_get_rate(&msm_host->base, is_bonded_dsi,
 							msm_host->mode);
 
@@ -1790,6 +1810,7 @@ static int dsi_host_attach(struct mipi_dsi_host *host,
 	msm_host->lanes = dsi->lanes;
 	msm_host->format = dsi->format;
 	msm_host->mode_flags = dsi->mode_flags;
+	msm_host->hs_rate = dsi->hs_rate;
 	if (dsi->dsc)
 		msm_host->dsc = dsi->dsc;
 

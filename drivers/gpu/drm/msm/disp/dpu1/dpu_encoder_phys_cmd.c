@@ -712,6 +712,7 @@ static void dpu_encoder_phys_cmd_init_ops(
 {
 	ops->is_master = dpu_encoder_phys_cmd_is_master;
 	ops->atomic_mode_set = dpu_encoder_phys_cmd_atomic_mode_set;
+	ops->seamless_mode_set = dpu_encoder_phys_cmd_tearcheck_config;
 	ops->enable = dpu_encoder_phys_cmd_enable;
 	ops->disable = dpu_encoder_phys_cmd_disable;
 	ops->control_vblank_irq = dpu_encoder_phys_cmd_control_vblank_irq;

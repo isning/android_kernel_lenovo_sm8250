@@ -460,6 +460,26 @@ static int dpu_kms_check_mode_changed(struct msm_kms *kms, struct drm_atomic_sta
 	return 0;
 }
 
+static void dpu_kms_commit_seamless_modeset(struct msm_kms *kms,
+					    struct drm_atomic_state *state)
+{
+	struct drm_crtc_state *new_crtc_state;
+	struct drm_encoder *drm_enc;
+	struct drm_crtc *crtc;
+	int i;
+
+	for_each_new_crtc_in_state(state, crtc, new_crtc_state, i) {
+		struct dpu_crtc_state *cstate = to_dpu_crtc_state(new_crtc_state);
+
+		if (!cstate->seamless_mode_changed)
+			continue;
+
+		drm_for_each_encoder_mask(drm_enc, crtc->dev,
+					  new_crtc_state->encoder_mask)
+			dpu_encoder_seamless_mode_set(drm_enc, new_crtc_state);
+	}
+}
+
 static void dpu_kms_flush_commit(struct msm_kms *kms, unsigned crtc_mask)
 {
 	struct dpu_kms *dpu_kms = to_dpu_kms(kms);
@@ -1079,6 +1099,7 @@ static const struct msm_kms_funcs kms_funcs = {
 	.enable_commit   = dpu_kms_enable_commit,
 	.disable_commit  = dpu_kms_disable_commit,
 	.check_mode_changed = dpu_kms_check_mode_changed,
+	.commit_seamless_modeset = dpu_kms_commit_seamless_modeset,
 	.flush_commit    = dpu_kms_flush_commit,
 	.wait_flush      = dpu_kms_wait_flush,
 	.complete_commit = dpu_kms_complete_commit,

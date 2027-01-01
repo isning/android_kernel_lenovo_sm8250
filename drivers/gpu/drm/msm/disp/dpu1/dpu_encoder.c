@@ -13,6 +13,7 @@
 #include <linux/seq_file.h>
 
 #include <drm/drm_atomic.h>
+#include <drm/drm_bridge.h>
 #include <drm/drm_crtc.h>
 #include <drm/drm_file.h>
 #include <drm/drm_probe_helper.h>
@@ -797,6 +798,41 @@ bool dpu_encoder_needs_modeset(struct drm_encoder *drm_enc, struct drm_atomic_st
 	return false;
 }
 
+bool dpu_encoder_can_seamless_mode_switch(struct drm_encoder *drm_enc)
+{
+	struct dpu_encoder_virt *dpu_enc;
+	struct drm_bridge *last_bridge;
+	bool has_bridge_mode_set;
+	int i;
+
+	if (!drm_enc)
+		return false;
+
+	dpu_enc = to_dpu_encoder_virt(drm_enc);
+	if (dpu_enc->disp_info.intf_type != INTF_DSI ||
+	    !dpu_enc->disp_info.is_cmd_mode ||
+	    !dpu_enc->num_phys_encs)
+		return false;
+
+	if (dpu_encoder_is_dsc_enabled(drm_enc))
+		return false;
+
+	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
+		struct dpu_encoder_phys *phys = dpu_enc->phys_encs[i];
+
+		if (!phys || phys->intf_mode != INTF_MODE_CMD ||
+		    !phys->ops.seamless_mode_set)
+			return false;
+	}
+
+	last_bridge = drm_bridge_chain_get_last_bridge(drm_enc);
+	has_bridge_mode_set = last_bridge && last_bridge->funcs &&
+			      last_bridge->funcs->mode_set;
+	drm_bridge_put(last_bridge);
+
+	return has_bridge_mode_set;
+}
+
 static void _dpu_encoder_update_vsync_source(struct dpu_encoder_virt *dpu_enc,
 			struct msm_display_info *disp_info)
 {
@@ -1312,6 +1348,51 @@ static void dpu_encoder_virt_atomic_mode_set(struct drm_encoder *drm_enc,
 		if (phys->ops.atomic_mode_set)
 			phys->ops.atomic_mode_set(phys, crtc_state, conn_state);
 	}
+}
+
+void dpu_encoder_seamless_mode_set(struct drm_encoder *drm_enc,
+				   struct drm_crtc_state *crtc_state)
+{
+	struct dpu_encoder_virt *dpu_enc;
+	struct drm_bridge *bridge;
+	int i;
+
+	if (!drm_enc || !crtc_state)
+		return;
+
+	dpu_enc = to_dpu_encoder_virt(drm_enc);
+
+	mutex_lock(&dpu_enc->enc_lock);
+	if (!dpu_enc->enabled) {
+		mutex_unlock(&dpu_enc->enc_lock);
+		return;
+	}
+
+	/* Ensure any in-flight command-mode frame burst to GRAM completed */
+	dpu_encoder_wait_for_tx_complete(drm_enc);
+
+	if (dpu_encoder_resource_control(drm_enc, DPU_ENC_RC_EVENT_KICKOFF)) {
+		mutex_unlock(&dpu_enc->enc_lock);
+		return;
+	}
+
+	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
+		struct dpu_encoder_phys *phys = dpu_enc->phys_encs[i];
+
+		phys->cached_mode = crtc_state->adjusted_mode;
+		if (phys->ops.seamless_mode_set)
+			phys->ops.seamless_mode_set(phys);
+	}
+
+	if (dpu_enc->disp_info.is_cmd_mode)
+		_dpu_encoder_update_vsync_source(dpu_enc, &dpu_enc->disp_info);
+
+	mutex_unlock(&dpu_enc->enc_lock);
+
+	bridge = drm_bridge_chain_get_first_bridge(drm_enc);
+	drm_bridge_chain_mode_set(bridge, &crtc_state->mode,
+				  &crtc_state->adjusted_mode);
+	drm_bridge_put(bridge);
 }
 
 static void _dpu_encoder_virt_enable_helper(struct drm_encoder *drm_enc)
