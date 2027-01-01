@@ -546,6 +546,13 @@ config NTSYNC
 
 	  If unsure, say N.
 
+config REBOOT_ESCROW_RAM
+	tristate "Warm-reboot DRAM Reboot Escrow character device"
+	depends on OF && HAS_IOMEM
+	help
+	  Exposes a reserved warm-reboot DRAM region as /dev/reboot_escrow for
+	  Android IRebootEscrow HAL key persistence across unattended OTA reboots.
+
 config VCPU_STALL_DETECTOR
 	tristate "Guest vCPU stall detector"
 	depends on OF && HAS_IOMEM
