@@ -79,8 +79,12 @@ static int q6hdmi_hw_params(struct snd_pcm_substream *substream,
 		hdmi->bit_width = 16;
 		break;
 	case SNDRV_PCM_FORMAT_S24_LE:
+	case SNDRV_PCM_FORMAT_S24_3LE:
+	case SNDRV_PCM_FORMAT_S32_LE:
 		hdmi->bit_width = 24;
 		break;
+	default:
+		return -EINVAL;
 	}
 
 	ret = q6dsp_get_channel_allocation(channels);
@@ -397,6 +401,7 @@ static int q6afe_dai_prepare(struct snd_pcm_substream *substream,
 			dev_err(dai->dev, "fail to close AFE port (%d)\n", rc);
 			return rc;
 		}
+		dai_data->is_port_started[dai->id] = false;
 	}
 
 	switch (dai->id) {
@@ -437,8 +442,15 @@ static int q6afe_dai_prepare(struct snd_pcm_substream *substream,
 
 	rc = q6afe_port_start(dai_data->port[dai->id]);
 	if (rc < 0) {
-		dev_err(dai->dev, "fail to start AFE port %x\n", dai->id);
-		return rc;
+		dev_warn(dai->dev,
+			 "AFE port 0x%x start failed (%d), resetting and retrying\n",
+			 dai->id, rc);
+		q6afe_port_stop(dai_data->port[dai->id]);
+		rc = q6afe_port_start(dai_data->port[dai->id]);
+		if (rc < 0) {
+			dev_err(dai->dev, "fail to start AFE port %x\n", dai->id);
+			return rc;
+		}
 	}
 	dai_data->is_port_started[dai->id] = true;
 

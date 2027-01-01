@@ -113,6 +113,7 @@ static int sm8250_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 
 	rate->min = rate->max = 48000;
 	channels->min = channels->max = 2;
+	snd_mask_none(fmt);
 	if (cpu_dai->id == PRIMARY_MI2S_RX && of_machine_is_compatible("lenovo,j716f"))
 		snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S24_LE);
 	else
@@ -196,6 +197,28 @@ static int sm8250_snd_prepare(struct snd_pcm_substream *substream)
 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
 	struct sm8250_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
+	struct snd_soc_dai *codec_dai;
+	int i, ret;
+
+	/*
+	 * Q6AFE DISPLAY_PORT_RX (0x6020) requires the MSM DP controller audio
+	 * engine (MMSS_DP_AUDIO_CFG) to be clocked and enabled before
+	 * AFE_PORT_CMD_DEVICE_START is sent, otherwise ADSP times out (-110).
+	 * Since drm_bridge hdmi-codec enables DP audio in codec_dai->prepare
+	 * (after userspace IEC958 status setup) while ASoC runs cpu_dai->prepare
+	 * before codec_dai->prepare, pre-prepare codec_dai here first.
+	 */
+	if (cpu_dai->id == DISPLAY_PORT_RX) {
+		for_each_rtd_codec_dais(rtd, i, codec_dai) {
+			if (codec_dai->driver->ops &&
+			    codec_dai->driver->ops->prepare) {
+				ret = codec_dai->driver->ops->prepare(substream,
+								     codec_dai);
+				if (ret < 0)
+					return ret;
+			}
+		}
+	}
 
 	return qcom_snd_sdw_prepare(substream, &data->stream_prepared[cpu_dai->id]);
 }
